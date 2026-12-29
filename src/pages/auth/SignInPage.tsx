@@ -8,7 +8,11 @@ import { Input } from '@/components/ui/Input';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { useToastStore } from '@/stores/useToastStore';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { clearFailures, pauseLeft, recordFailure } from '@/lib/signInPause';
 import { authErrorMessage } from './authErrors';
+
+const pauseMessage = (minutes: number) =>
+  `Too many wrong passwords. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}, or use "Forgot Password?" to set a new one.`;
 
 export default function SignInPage() {
   const [email, setEmail] = useState('');
@@ -33,31 +37,28 @@ export default function SignInPage() {
       return;
     }
 
+    const paused = pauseLeft(email);
+    if (paused > 0) {
+      setError(pauseMessage(paused));
+      return;
+    }
+
     setLoading(true);
 
     try {
-      // Best-effort lockout check; errors mean the RPC is unavailable — skip.
-      const { data: locked } = await supabase.rpc('is_account_locked', {
-        p_email: email,
-      });
-      if (locked === true) {
-        setError('Account is temporarily locked due to too many failed attempts. Please try again later.');
-        setLoading(false);
-        return;
-      }
-
       const { data, error: signInError } = await supabase.auth.signInWithPassword({
         email,
         password,
       });
 
       if (signInError) {
-        // Failed-attempt accounting happens server-side; the client-side
-        // record_failed_login RPC was revoked in migration 005 (L26).
-        setError(authErrorMessage(signInError));
+        if (signInError.code === 'invalid_credentials') recordFailure(email);
+        const nowPaused = pauseLeft(email);
+        setError(nowPaused > 0 ? pauseMessage(nowPaused) : authErrorMessage(signInError));
         return;
       }
 
+      clearFailures(email);
       if (data.user && data.session) {
         setUser(data.user, data.session);
         addToast('success', 'Signed in successfully!');

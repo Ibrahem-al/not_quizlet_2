@@ -259,3 +259,8 @@ export const FOLDER_COLORS: Record<string, string> = {
   teal: '#14b8a6',
   gray: '#6b7280',
 };
+
+/** Plain text made safe to put inside card HTML. */
+export function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c);
+}

@@ -3,7 +3,7 @@ import type { AnswerDirection, Card, QuestionType } from '@/types';
 import { supabase } from '@/lib/supabase';
 import { buildEquivalenceGroups } from '@/lib/equivalence';
 import { buildGameQuestion, isCorrectOption } from '@/lib/gameQuestions';
-import { fairRepeatCards, hasDefinitionContent, hasTermContent, stripHtml } from '@/lib/utils';
+import { fairRepeatCards, hasDefinitionContent, hasTermContent, stripHtml, escapeHtml } from '@/lib/utils';
 
 // ============================================================
 // Buzzer Battle — live classroom game over Supabase Realtime.
@@ -193,10 +193,6 @@ export function buildLiveQuestions(
     }
   });
   return out;
-}
-
-function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c);
 }
 
 function toText(html: string): string {

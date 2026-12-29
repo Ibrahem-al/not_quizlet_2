@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import {
+  Camera,
   Plus,
   BookOpen,
   GraduationCap,
@@ -21,7 +22,7 @@ import {
   Copy,
 } from 'lucide-react';
 import type { Card, StudySet } from '@/types';
-import { generateId, hasDefinitionContent, hasTermContent, stripHtml } from '@/lib/utils';
+import { escapeHtml, generateId, hasDefinitionContent, hasTermContent, stripHtml } from '@/lib/utils';
 import { useSetStore } from '@/stores/useSetStore';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { useFilterStore } from '@/stores/useFilterStore';
@@ -31,6 +32,7 @@ import { isSupabaseConfigured } from '@/lib/supabase';
 import { getShareLinkErrorMessage } from '@/lib/cloudSync';
 import { clearDraft, writeDraft } from '@/lib/drafts';
 import { contentOf, type SetContent } from '@/lib/setMerge';
+import type { CardText } from '@/lib/ocrParser';
 import { nameFor } from '@/lib/libraryActions';
 import { copyText, shareSet, unshareSet } from '@/lib/sharing';
 import { resolveSetId, useSyncStatusStore } from '@/lib/syncEngine';
@@ -49,6 +51,9 @@ const GameBrowserModal = lazy(() =>
 );
 const PrintDialog = lazy(() =>
   import('@/components/PrintDialog').then((m) => ({ default: m.PrintDialog })),
+);
+const PhotoImportModal = lazy(() =>
+  import('@/components/PhotoImportModal').then((m) => ({ default: m.PhotoImportModal })),
 );
 const MoveToFolderModal = lazy(() => import('@/components/MoveToFolderModal'));
 
@@ -97,9 +102,11 @@ function SetDetailPage() {
   const [gameBrowserOpen, setGameBrowserOpen] = useState(false);
   const [printDialogOpen, setPrintDialogOpen] = useState(false);
   const [folderModalOpen, setFolderModalOpen] = useState(false);
+  const [photoOpen, setPhotoOpen] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const gameBrowserMounted = useMountOnFirstOpen(gameBrowserOpen);
   const printDialogMounted = useMountOnFirstOpen(printDialogOpen);
+  const photoMounted = useMountOnFirstOpen(photoOpen);
   const folderModalMounted = useMountOnFirstOpen(folderModalOpen);
   const [sharing, setSharing] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
@@ -433,6 +440,20 @@ function SetDetailPage() {
     });
     scheduleSave();
   }, [scheduleSave]);
+
+  const handleImportCards = useCallback(
+    (texts: CardText[]) => {
+      const added = texts.map(({ term, definition }) => ({
+        ...createEmptyCard(),
+        term: `<p>${escapeHtml(term.trim())}</p>`,
+        definition: `<p>${escapeHtml(definition.trim())}</p>`,
+      }));
+      setLocalSet((prev) => (prev ? { ...prev, cards: [...prev.cards, ...added] } : prev));
+      scheduleSave();
+      addToast('success', `Added ${added.length} ${added.length === 1 ? 'card' : 'cards'} from your photo.`);
+    },
+    [scheduleSave, addToast],
+  );
 
   const shareUrl = localSet?.shareToken
     ? `${window.location.origin}/shared/${localSet.shareToken}`
@@ -933,7 +954,7 @@ function SetDetailPage() {
         </div>
 
         {/* Add card + Save buttons */}
-        <div className="flex justify-center gap-3 py-4">
+        <div className="flex flex-wrap justify-center gap-3 py-4">
           <Button
             variant="secondary"
             icon={<Save size={18} />}
@@ -946,8 +967,17 @@ function SetDetailPage() {
             variant="primary"
             icon={<Plus size={18} />}
             onClick={handleAddCard}
+            className="whitespace-nowrap"
           >
             Add Card
+          </Button>
+          <Button
+            variant="outline"
+            icon={<Camera size={16} />}
+            onClick={() => setPhotoOpen(true)}
+            className="whitespace-nowrap"
+          >
+            From Photo
           </Button>
         </div>
 
@@ -976,6 +1006,14 @@ function SetDetailPage() {
               isOpen={printDialogOpen}
               onClose={() => setPrintDialogOpen(false)}
               set={localSet}
+            />
+          )}
+
+          {photoMounted && (
+            <PhotoImportModal
+              isOpen={photoOpen}
+              onClose={() => setPhotoOpen(false)}
+              onImportCards={handleImportCards}
             />
           )}
 

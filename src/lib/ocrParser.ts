@@ -1,98 +1,90 @@
-/**
- * Parses OCR-extracted text into term-definition pairs.
- * Attempts multiple formats in order of specificity.
- */
-export function parseOCRText(
-  text: string
-): { term: string; definition: string }[] {
-  const lines = text
-    .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
+export interface CardText {
+  term: string;
+  definition: string;
+}
 
-  if (lines.length === 0) return [];
+/** A recognised word and where it is on the photo. */
+export interface PhotoWord {
+  text: string;
+  bbox: { x0: number; x1: number; y0: number; y1: number };
+}
 
-  // 1. Try numbered list: "1. term - definition" or "1) term - definition".
-  // Strip the number prefix, then split on the first space-delimited separator
-  // so hyphens/colons inside the term (e-mail, x-ray, ratio a:b) don't mis-split.
-  const numberedRegex = /^\d+[.)]\s*(.+)$/;
-  const numberedPairs = lines
-    .map((line) => {
-      const m = numberedRegex.exec(line);
-      if (!m) return null;
-      return splitTermDefinition(m[1]);
-    })
-    .filter((p): p is { term: string; definition: string } => p !== null);
+const ARABIC = /\p{Script=Arabic}/u;
+const LETTER = /\p{L}/u;
 
-  if (numberedPairs.length >= 2) {
-    return filterValid(numberedPairs);
-  }
+function scriptOf(text: string): 'arabic' | 'other' | 'none' {
+  if (ARABIC.test(text)) return 'arabic';
+  return LETTER.test(text) ? 'other' : 'none';
+}
 
-  // 2. Try tab-separated
-  const tabPairs = lines
-    .filter((line) => line.includes('\t'))
-    .map((line) => {
-      const parts = line.split('\t');
-      if (parts.length >= 2) {
-        return { term: parts[0].trim(), definition: parts.slice(1).join(' ').trim() };
+/** One line of a photo as text. Wide gaps become tabs, so a two-column word
+ *  list keeps its columns, and Arabic words are put in reading order. */
+export function lineFromWords(words: PhotoWord[]): string {
+  const sorted = words
+    .filter((w) => w.text.trim())
+    .sort((a, b) => a.bbox.x0 - b.bbox.x0);
+  if (sorted.length === 0) return '';
+  const heights = sorted.map((w) => w.bbox.y1 - w.bbox.y0).sort((a, b) => a - b);
+  const wideGap = heights[Math.floor(heights.length / 2)] * 1.5;
+
+  const columns: PhotoWord[][] = [[sorted[0]]];
+  sorted.slice(1).forEach((word, i) => {
+    if (word.bbox.x0 - sorted[i].bbox.x1 > wideGap) columns.push([word]);
+    else columns.at(-1)!.push(word);
+  });
+  return columns.map((column) => readingOrder(column.map((w) => w.text.trim()))).join('\t');
+}
+
+/** Words listed from left to right, in the order they are read. */
+function readingOrder(words: string[]): string {
+  const scripts = words.map(scriptOf);
+  if (!scripts.includes('arabic')) return words.join(' ');
+  if (!scripts.includes('other')) return words.reverse().join(' ');
+  // Mixed: only the Arabic stretches run the other way.
+  const out: string[] = [];
+  for (let i = 0; i < words.length; ) {
+    let end = i + 1;
+    if (scripts[i] === 'arabic') {
+      for (let j = end; j < words.length && scripts[j] !== 'other'; j += 1) {
+        if (scripts[j] === 'arabic') end = j + 1;
       }
-      return null;
-    })
-    .filter((p): p is { term: string; definition: string } => p !== null);
-
-  if (tabPairs.length >= 2) {
-    return filterValid(tabPairs);
+    }
+    out.push(...words.slice(i, end).reverse());
+    i = end;
   }
-
-  // 3. Try dash or colon separated: "term - definition" or "term: definition"
-  const separatorPairs = lines
-    .map((line) => splitTermDefinition(line))
-    .filter((p): p is { term: string; definition: string } => p !== null);
-
-  if (separatorPairs.length >= 1) {
-    return filterValid(separatorPairs);
-  }
-
-  return [];
+  return out.join(' ');
 }
 
-/**
- * Splits a line into term/definition on the first space-delimited separator.
- * Requires spaces around the dash (" - ", " – ") or a ": " colon so hyphenated
- * or colon-bearing terms (e-mail, x-ray, ratio a:b) are not split mid-term.
- */
-function splitTermDefinition(
-  text: string
-): { term: string; definition: string } | null {
-  // Try " - " first (spaces around the dash avoid splitting hyphenated words)
-  const dashIndex = text.indexOf(' - ');
-  if (dashIndex > 0) {
-    return {
-      term: text.slice(0, dashIndex).trim(),
-      definition: text.slice(dashIndex + 3).trim(),
-    };
+const NUMBERING = /^(?:\(?[\d٠-٩]{1,3}\s*[.):-]|[•●▪*])\s*/;
+// Spaces around dashes, so e-mail and x-ray stay whole; a colon only needs one
+// after it, so 3:4 stays whole too.
+const SEPARATORS = [/\t+/, /\s+[-–—=|]+\s+/, /\s*:\s+/, / {3,}/];
+
+function splitLine(line: string): CardText | null {
+  for (const separator of SEPARATORS) {
+    const match = separator.exec(line);
+    if (!match || match.index === 0) continue;
+    const term = line.slice(0, match.index).trim();
+    const definition = line.slice(match.index + match[0].length).replace(/\s+/g, ' ').trim();
+    if (term && definition) return { term, definition };
   }
-  // Try en-dash
-  const enDashIndex = text.indexOf(' – ');
-  if (enDashIndex > 0) {
-    return {
-      term: text.slice(0, enDashIndex).trim(),
-      definition: text.slice(enDashIndex + 3).trim(),
-    };
-  }
-  // Try colon ("term: definition")
-  const colonIndex = text.indexOf(': ');
-  if (colonIndex > 0) {
-    return {
-      term: text.slice(0, colonIndex).trim(),
-      definition: text.slice(colonIndex + 2).trim(),
-    };
-  }
-  return null;
+  // "book كتاب": the one place where the writing changes between scripts.
+  const words = line.split(/\s+/);
+  const scripts = words.map(scriptOf);
+  const known = scripts.filter((s) => s !== 'none');
+  const changes = known.filter((s, i) => i > 0 && s !== known[i - 1]).length;
+  if (changes !== 1) return null;
+  const at = scripts.findIndex((s) => s !== 'none' && s !== known[0]);
+  return { term: words.slice(0, at).join(' '), definition: words.slice(at).join(' ') };
 }
 
-function filterValid(
-  pairs: { term: string; definition: string }[]
-): { term: string; definition: string }[] {
-  return pairs.filter((p) => p.term.length > 0 && p.definition.length > 0);
+/** Turn text read from a photo into cards, one per line. A line without two
+ *  recognisable sides becomes a card with an empty definition to fill in. */
+export function parseOCRText(text: string): CardText[] {
+  return text
+    .replace(/[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, '')
+    .split('\n')
+    .map((line) => line.trim().replace(NUMBERING, '').trim())
+    .filter((line) => (line.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= 2)
+    .map((line) => splitLine(line) ?? { term: line.replace(/\s+/g, ' '), definition: '' });
 }

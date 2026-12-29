@@ -24,6 +24,8 @@ export default defineConfig({
         ],
       },
       workbox: {
+        // The photo reader is large and rarely used: only fetched when needed.
+        globIgnores: ['**/tesseract*', '**/worker.min*'],
         runtimeCaching: [
           {
             // A stored picture never changes: download it once, then keep it

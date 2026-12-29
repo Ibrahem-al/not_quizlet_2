@@ -16,6 +16,7 @@ export function authErrorMessage(error: AuthError): string {
     case 'over_request_rate_limit':
       return 'Too many attempts. Wait a few minutes and try again.';
   }
+  if (error.status === 429) return 'Too many attempts. Wait a few minutes and try again.';
   if (error.name === 'AuthRetryableFetchError') {
     return 'Could not reach the server. Check your connection and try again.';
   }
