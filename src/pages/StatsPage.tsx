@@ -3,6 +3,7 @@ import PageTransition from '@/components/layout/PageTransition';
 import { Card } from '@/components/ui/Card';
 import { useSetStore } from '@/stores/useSetStore';
 import { formatDuration } from '@/lib/utils';
+import { dateKey as localDateKey, longestStreak } from '@/lib/dailyQuest';
 import type { ReviewLog } from '@/types';
 
 /** Animate a number counting up to target. */
@@ -20,7 +21,8 @@ function useAnimatedCounter(target: number, duration = 800): number {
     const start = performance.now();
     function tick(now: number) {
       const elapsed = now - start;
-      const progress = Math.min(elapsed / duration, 1);
+      // The first frame's timestamp can be slightly before `start`.
+      const progress = Math.max(0, Math.min(elapsed / duration, 1));
       // ease-out quad
       const eased = 1 - (1 - progress) * (1 - progress);
       const current = Math.round(from + (target - from) * eased);
@@ -39,8 +41,7 @@ function useAnimatedCounter(target: number, duration = 800): number {
 
 /** Get a date string (YYYY-MM-DD) for a timestamp. */
 function dateKey(ts: number): string {
-  const d = new Date(ts);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return localDateKey(new Date(ts));
 }
 
 function StatsPage() {
@@ -56,7 +57,7 @@ function StatsPage() {
     const logs: ReviewLog[] = [];
     for (const set of sets) {
       for (const card of set.cards) {
-        for (const log of card.history) {
+        for (const log of card.history ?? []) {
           logs.push(log);
         }
       }
@@ -67,12 +68,13 @@ function StatsPage() {
   // Compute aggregate stats
   const totalReviews = allLogs.length;
   const totalTimeMs = useMemo(
-    () => allLogs.reduce((sum, l) => sum + l.timeSpent, 0),
+    () => allLogs.reduce((sum, l) => sum + (l.timeSpent || 0), 0),
     [allLogs],
   );
+  // From the logs themselves; no part of the app maintains studyStats.streakDays.
   const bestStreak = useMemo(
-    () => Math.max(0, ...sets.map((s) => s.studyStats.streakDays)),
-    [sets],
+    () => longestStreak(allLogs.map((l) => dateKey(l.date))),
+    [allLogs],
   );
 
   const animatedReviews = useAnimatedCounter(totalReviews);
@@ -109,6 +111,7 @@ function StatsPage() {
       learn: 0,
       match: 0,
       test: 0,
+      game: 0,
     };
     for (const log of allLogs) {
       if (log.mode in counts) {
@@ -128,6 +131,7 @@ function StatsPage() {
     learn: 'var(--color-success)',
     match: 'var(--color-warning)',
     test: 'var(--color-info, var(--color-primary))',
+    game: 'var(--color-warning)',
   };
 
   // Last 28 days bar chart
@@ -315,7 +319,7 @@ function StatsPage() {
                     className="text-sm font-medium capitalize"
                     style={{ color: 'var(--color-text)' }}
                   >
-                    {mode}
+                    {mode === 'game' ? 'Daily Quest' : mode}
                   </span>
                   <span
                     className="text-sm"

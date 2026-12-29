@@ -33,6 +33,7 @@ export interface StudyStats {
   streakDays: number;
 }
 
+/** Only found on sets saved by older versions of the app. */
 export type HiddenSetReason = 'legacy-share-replaced';
 
 export interface StudySet {

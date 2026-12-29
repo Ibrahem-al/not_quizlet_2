@@ -8,6 +8,7 @@ import { normalizeAnswer, shuffleArray, stripHtml } from '@/lib/utils';
 import { buildEquivalenceGroups, getEquivalentAnswers, getWrongOptionPool, gradeWrittenAnswer } from '@/lib/equivalence';
 import { buildGameQuestion, gradeGameAnswer, type GameQuestion } from '@/lib/gameQuestions';
 import { getBest, submitScore } from '@/lib/gameRecords';
+import { isRtl } from '@/lib/crosswordGenerator';
 import { playSound } from '@/lib/gameSounds';
 import { Button } from '@/components/ui/Button';
 import StudyContent from '@/components/StudyContent';
@@ -24,7 +25,7 @@ import {
   SetupSection,
   type Feedback,
 } from '@/components/games/GameKit';
-import { celebrate, useAnswerKeys, useEscToQuit, usePopups } from '@/components/games/gameLogic';
+import { celebrate, gameKey, isTypingTarget, ownsEnterKey, useAnswerKeys, useEscToQuit, usePopups } from '@/components/games/gameLogic';
 import './EscapeRoomMode.css';
 
 // ============================================================
@@ -306,8 +307,10 @@ function CodeLock({ lock, api, active }: { lock: CodeLockData; api: LockApi; act
   useEffect(() => {
     if (!keypad || !active) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (/^[0-9]$/.test(e.key)) press(e.key);
+      if (e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(e.target)) return;
+      if (e.key === 'Enter' && ownsEnterKey(e.target)) return; // Enter presses the focused key
+      const k = gameKey(e);
+      if (/^[0-9]$/.test(k)) press(k);
       else if (e.key === 'Backspace') press('back');
       else if (e.key === 'Enter') press('enter');
       else return;
@@ -321,7 +324,7 @@ function CodeLock({ lock, api, active }: { lock: CodeLockData; api: LockApi; act
   useEffect(() => {
     if (keypad || feedback !== 'wrong' || !active) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !e.repeat && !ownsEnterKey(e.target)) {
         e.preventDefault();
         next();
       }
@@ -445,12 +448,21 @@ function WordLock({ lock, api, active }: { lock: WordLockData; api: LockApi; act
   const [shake, setShake] = useState(0);
   const [open, setOpen] = useState(false);
   const term = stripHtml(lock.card.term);
-  const letters = term.replace(/\s/g, '').length;
+  // One blank per letter: vowel marks and accents stay with the letter they sit on.
+  const units = useMemo(() => term.match(/\P{M}\p{M}*/gu) ?? [], [term]);
+  const spelled = units.filter((u) => !/^\s/.test(u));
+  const letters = spelled.length;
+
+  const inputRef = useRef<HTMLInputElement>(null);
+  // autoFocus does nothing while the input is disabled by the countdown.
+  useEffect(() => {
+    if (active) inputRef.current?.focus();
+  }, [active]);
 
   const masked = useMemo(() => {
     const out: string[] = [];
     let shown = 0;
-    for (const ch of term) {
+    for (const ch of units) {
       if (/\s/.test(ch)) {
         out.push('  ');
         continue;
@@ -459,7 +471,7 @@ function WordLock({ lock, api, active }: { lock: WordLockData; api: LockApi; act
       out.push(shown <= hints ? ch : '_');
     }
     return out.join(' ');
-  }, [term, hints]);
+  }, [units, hints]);
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -485,16 +497,23 @@ function WordLock({ lock, api, active }: { lock: WordLockData; api: LockApi; act
         <StudyContent html={lock.card.definition} className="text-lg font-semibold leading-snug" />
       </div>
       <p
+        dir={isRtl(term.match(/\p{L}/u)?.[0] ?? '') ? 'rtl' : 'ltr'}
         className="mb-3 text-lg font-extrabold tabular-nums break-all"
         style={{ color: 'var(--color-text)', fontFamily: 'var(--font-display)', letterSpacing: '0.08em', whiteSpace: 'pre-wrap' }}
-        aria-label={hints > 0 ? `Starts with ${term.replace(/\s/g, '').slice(0, hints)}` : `${letters} letters`}
+        aria-label={hints > 0 ? `Starts with ${spelled.slice(0, hints).join('')}` : `${letters} letters`}
       >
         {masked}
       </p>
       <form onSubmit={submit} className="flex gap-2">
         <input
           key={shake}
+          ref={inputRef}
           type="text"
+          dir="auto"
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
           value={text}
           onChange={(e) => setText(e.target.value)}
           disabled={open || !active}
@@ -615,9 +634,14 @@ function MatchLock({ lock, api, active }: { lock: MatchLockData; api: LockApi; a
   const [open, setOpen] = useState(false);
   const [shake, setShake] = useState(0);
 
-  /** Is dial position `pos` (index into display order) right for term i? */
-  const fits = (i: number, pos: number | null) =>
-    pos !== null && normalizeAnswer(lock.cards[lock.order[pos]].definition) === normalizeAnswer(lock.cards[i].definition);
+  /** Is dial position `pos` (index into display order) right for term i?
+   *  Cards that share a term look the same here, so either definition is right. */
+  const fits = (i: number, pos: number | null) => {
+    if (pos === null) return false;
+    const card = lock.cards[i];
+    const shown = lock.cards[lock.order[pos]];
+    return normalizeAnswer(shown.definition) === normalizeAnswer(card.definition) || normalizeAnswer(shown.term) === normalizeAnswer(card.term);
+  };
 
   const turn = (i: number, dir: 1 | -1 = 1) => {
     if (locked[i] || open || !active) return;
@@ -1136,11 +1160,22 @@ export default function EscapeRoomMode({ cards, setId, exitUrl }: ModeProps) {
     if (phase === 'won') return celebrate(['#ffd23e', '#fff3c4', MASCOT_COLOR, '#3ccf7a'], 1400);
   }, [phase]);
 
-  // The clock.
+  // The clock. Time with the tab hidden is given back.
   useEffect(() => {
     if (phase !== 'game') return;
     let lastWhole = -1;
+    let hiddenAt = document.hidden ? Date.now() : 0;
+    const onVisibility = () => {
+      if (document.hidden) {
+        hiddenAt = Date.now();
+      } else if (hiddenAt) {
+        deadline.current += Date.now() - hiddenAt;
+        hiddenAt = 0;
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     const id = setInterval(() => {
+      if (hiddenAt) return;
       const left = deadline.current - Date.now();
       if (left <= 0) {
         setTimeLeft(0);
@@ -1152,7 +1187,10 @@ export default function EscapeRoomMode({ cards, setId, exitUrl }: ModeProps) {
       if (whole <= 10 && whole !== lastWhole) playSound('tick');
       lastWhole = whole;
     }, 200);
-    return () => clearInterval(id);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [phase]);
 
   const start = useCallback(
@@ -1170,6 +1208,7 @@ export default function EscapeRoomMode({ cards, setId, exitUrl }: ModeProps) {
       setDoorOpen(false);
       setEscaping(false);
       setMood('idle');
+      setFlash(0);
       setResult(null);
       setBest(undefined);
       setPhase('countdown');
@@ -1245,6 +1284,7 @@ export default function EscapeRoomMode({ cards, setId, exitUrl }: ModeProps) {
           setLockIdx(0);
           setDoorOpen(false);
           setMood('idle');
+          setFlash(0); // or the new scene replays the last penalty's red flash
           setPhase('game');
         }, reduce ? 600 : DOOR_MS);
       },

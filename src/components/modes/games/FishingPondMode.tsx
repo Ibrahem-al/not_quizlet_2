@@ -7,11 +7,10 @@ import {
   fairRepeatCards,
   hasDefinitionContent,
   hasTermContent,
-  normalizeAnswer,
   shuffleArray,
   stripHtml,
 } from '@/lib/utils';
-import { buildEquivalenceGroups, getEquivalentAnswers, getWrongOptionPool } from '@/lib/equivalence';
+import { buildEquivalenceGroups, getWrongOptionPool } from '@/lib/equivalence';
 import { submitScore } from '@/lib/gameRecords';
 import { playSound } from '@/lib/gameSounds';
 import StudyContent from '@/components/StudyContent';
@@ -29,7 +28,7 @@ import {
   ScoreCounter,
   SetupSection,
 } from '@/components/games/GameKit';
-import { celebrate, comboMultiplier, formatMultiplier, useEscToQuit, usePopups } from '@/components/games/gameLogic';
+import { celebrate, comboMultiplier, formatMultiplier, gameKey, isTypingTarget, useEscToQuit, usePopups } from '@/components/games/gameLogic';
 import './FishingPondMode.css';
 
 // ============================================================
@@ -139,24 +138,38 @@ function labelFor(html: string): { label: string; imageOnly: boolean } {
   return { label: truncate(text, LABEL_MAX), imageOnly: !text && /<img/i.test(html) };
 }
 
+/** Labels for one round's fish. Long answers that would be cut to the same text
+ *  are cut around the first difference instead, so the fish can be told apart. */
+function fishLabels(htmls: string[]): { label: string; imageOnly: boolean }[] {
+  const base = htmls.map(labelFor);
+  const texts = htmls.map((h) => stripHtml(h).replace(/\s+/g, ' '));
+  return base.map((b, i) => {
+    const text = texts[i];
+    if (text.length <= LABEL_MAX) return b;
+    let diff = Infinity;
+    base.forEach((other, k) => {
+      if (k === i || other.label !== b.label) return;
+      let n = 0;
+      while (n < text.length && text[n] === texts[k][n]) n++;
+      diff = Math.min(diff, n);
+    });
+    if (diff === Infinity) return b;
+    const word = text.lastIndexOf(' ', diff - 1) + 1;
+    const from = diff - word > 15 ? diff : word;
+    return { ...b, label: `…${truncate(text.slice(from), LABEL_MAX - 1)}` };
+  });
+}
+
 /** Build every round up front (randomness lives here, in the start handler). */
-function buildRounds(cards: Card[], groups: Map<string, Card[]>, config: Config): Round[] {
+function buildRounds(cards: Card[], groups: Map<string, Card[]>, config: Config, still: boolean): Round[] {
   const promptOk = config.side === 'term' ? hasTermContent : hasDefinitionContent;
   const answerOk = config.side === 'term' ? hasDefinitionContent : hasTermContent;
   const answerSide: PromptSide = config.side === 'term' ? 'definition' : 'term';
 
   const eligible = cards
     .filter((c) => promptOk(c) && answerOk(c))
-    .map((card) => {
-      // Anything equivalent to the right answer is kept out of the distractors.
-      const valid = new Set(getEquivalentAnswers(card, answerSide, groups).map(normalizeAnswer));
-      const pool = getWrongOptionPool(card, cards, groups, answerSide).filter((a) => {
-        if (valid.has(normalizeAnswer(a))) return false;
-        const { label, imageOnly } = labelFor(a);
-        return label.length > 0 || imageOnly;
-      });
-      return { card, pool };
-    })
+    // The pool already leaves out blanks and anything equivalent to the right answer.
+    .map((card) => ({ card, pool: getWrongOptionPool(card, cards, groups, answerSide) }))
     .filter((e) => e.pool.length > 0);
 
   if (eligible.length === 0) return [];
@@ -169,13 +182,15 @@ function buildRounds(cards: Card[], groups: Map<string, Card[]>, config: Config)
     const answers = shuffleArray([answerHtml, ...wrongs]);
     const lanes = shuffleArray(answers.map((_, k) => k));
     const colors = shuffleArray(FISH_COLORS);
+    const labels = fishLabels(answers);
     const fish: FishSpec[] = answers.map((html, k) => ({
       id: `${i}-${k}`,
       html,
-      ...labelFor(html),
+      ...labels[k],
       correct: html === answerHtml,
       lane: lanes[k],
-      x0: Math.random(),
+      // Fish that don't move (reduced motion) alternate sides, or one could hide another's label for good.
+      x0: still ? (lanes[k] % 2) * 0.7 + Math.random() * 0.3 : Math.random(),
       dir: Math.random() < 0.5 ? 1 : -1,
       speed: 38 + Math.random() * 55,
       bob: Math.random() * Math.PI * 2,
@@ -448,7 +463,7 @@ export default function FishingPondMode({ cards, setId, exitUrl }: ModeProps) {
   const start = useCallback(
     (cfg: Config) => {
       clearTimers();
-      const built = buildRounds(cards, groups, cfg);
+      const built = buildRounds(cards, groups, cfg, reduce);
       setConfig(cfg);
       if (built.length === 0) {
         setEmpty(true);
@@ -474,7 +489,7 @@ export default function FishingPondMode({ cards, setId, exitUrl }: ModeProps) {
       escapedRef.current = false;
       setPhase('countdown');
     },
-    [cards, groups, clearTimers],
+    [cards, groups, clearTimers, reduce],
   );
 
   const finish = useCallback(() => {
@@ -642,8 +657,8 @@ export default function FishingPondMode({ cards, setId, exitUrl }: ModeProps) {
   useEffect(() => {
     if (!playing || !round || status !== 'swim') return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const n = parseInt(e.key, 10);
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || isTypingTarget(e.target)) return;
+      const n = parseInt(gameKey(e), 10);
       if (n >= 1 && n <= round.fish.length) {
         e.preventDefault();
         pick(round.fish[n - 1]);
@@ -829,7 +844,7 @@ export default function FishingPondMode({ cards, setId, exitUrl }: ModeProps) {
                   )}
                 </span>
                 {!f.imageOnly && (
-                  <span aria-hidden className="fp-chip" style={{ background: '#fff', color: ART.ink, boxShadow: '0 3px 0 rgba(0,0,0,0.25)' }}>
+                  <span aria-hidden dir="auto" className="fp-chip" style={{ background: '#fff', color: ART.ink, boxShadow: '0 3px 0 rgba(0,0,0,0.25)' }}>
                     {f.label}
                   </span>
                 )}

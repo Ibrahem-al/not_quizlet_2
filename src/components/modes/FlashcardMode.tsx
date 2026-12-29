@@ -1,9 +1,10 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { motion } from 'framer-motion';
 import { Shuffle } from 'lucide-react';
 import type { Card } from '@/types';
 import { useNavigate } from 'react-router-dom';
 import { stripHtml, shuffleArray } from '@/lib/utils';
+import { markStudied } from '@/lib/spaced-repetition';
 import { Button } from '@/components/ui/Button';
 import StudyContent from '@/components/StudyContent';
 
@@ -25,18 +26,12 @@ function FlashcardMode({ cards, setId, exitUrl }: FlashcardModeProps) {
   const [revealedWords, setRevealedWords] = useState(0);
   const [isRevealing, setIsRevealing] = useState(false);
 
-  const currentCard = deck[currentIndex];
-
-  // Resync the deck when the cards prop changes (cross-device pull, image
-  // migration writeback) so the visible deck never goes stale; keep the
-  // current position clamped to the new length.
-  useEffect(() => {
-    setDeck((prev) => {
-      if (prev === cards) return prev;
-      return isShuffled ? shuffleArray(cards) : cards;
-    });
-    setCurrentIndex((i) => Math.max(0, Math.min(i, cards.length - 1)));
-  }, [cards, isShuffled]);
+  // The deck's order and length are fixed for the session, but each card shows
+  // its latest content: a background sync replaces `cards` at any time and must
+  // not reshuffle the deck or move the user.
+  const latestById = useMemo(() => new Map(cards.map((c) => [c.id, c])), [cards]);
+  const deckCard = deck[currentIndex];
+  const currentCard = deckCard && (latestById.get(deckCard.id) ?? deckCard);
 
   const toggleShuffle = useCallback(() => {
     setDeck(isShuffled ? cards : shuffleArray(cards));
@@ -75,8 +70,9 @@ function FlashcardMode({ cards, setId, exitUrl }: FlashcardModeProps) {
       setIsRevealing(false);
     } else {
       setSessionComplete(true);
+      markStudied(setId);
     }
-  }, [currentIndex, deck.length]);
+  }, [currentIndex, deck.length, setId]);
 
   const handleProgressiveReveal = useCallback(() => {
     const words = getDefinitionWords();
@@ -107,6 +103,14 @@ function FlashcardMode({ cards, setId, exitUrl }: FlashcardModeProps) {
 
     function handleKeyDown(e: KeyboardEvent) {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      // Leave browser shortcuts such as Alt+Left (back) alone.
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      // Space on a button reached with the keyboard must press that button.
+      if (
+        e.key === ' ' &&
+        e.target instanceof Element &&
+        e.target.closest('button, a')?.matches(':focus-visible')
+      ) return;
 
       switch (e.key) {
         case ' ':
@@ -164,13 +168,14 @@ function FlashcardMode({ cards, setId, exitUrl }: FlashcardModeProps) {
             Session Complete
           </h2>
           <p className="text-lg mb-6" style={{ color: 'var(--color-text-secondary)' }}>
-            You reviewed all {cards.length} cards
+            You reviewed {deck.length === 1 ? '1 card' : `all ${deck.length} cards`}
           </p>
 
           <div className="flex flex-wrap gap-3 justify-center">
             <Button
               variant="primary"
               onClick={() => {
+                setDeck(isShuffled ? shuffleArray(cards) : cards);
                 setCurrentIndex(0);
                 setIsFlipped(false);
                 setRevealedWords(0);
@@ -237,8 +242,10 @@ function FlashcardMode({ cards, setId, exitUrl }: FlashcardModeProps) {
         />
       </div>
 
-      {/* Card */}
+      {/* Card. Keyed by position so the next card appears face up instead of
+          flipping back with its answer showing. */}
       <motion.div
+        key={`${currentIndex}-${currentCard.id}`}
         className="relative cursor-pointer select-none"
         style={{
           perspective: 1000,
@@ -259,6 +266,7 @@ function FlashcardMode({ cards, setId, exitUrl }: FlashcardModeProps) {
               backfaceVisibility: 'hidden',
               minHeight: '20rem',
             }}
+            initial={false}
             animate={{ rotateY: isFlipped ? 180 : 0 }}
             transition={{ type: 'spring', stiffness: 280, damping: 26 }}
           >
@@ -284,6 +292,7 @@ function FlashcardMode({ cards, setId, exitUrl }: FlashcardModeProps) {
               backfaceVisibility: 'hidden',
               minHeight: '20rem',
             }}
+            initial={false}
             animate={{ rotateY: isFlipped ? 0 : -180 }}
             transition={{ type: 'spring', stiffness: 280, damping: 26 }}
           >
@@ -294,8 +303,8 @@ function FlashcardMode({ cards, setId, exitUrl }: FlashcardModeProps) {
               >
                 Definition
               </div>
-              {isRevealing ? (
-                <p className="text-xl" style={{ color: 'var(--color-text)' }}>
+              {isRevealing && revealedWords < getDefinitionWords().length ? (
+                <p dir="auto" className="text-xl" style={{ color: 'var(--color-text)' }}>
                   {getRevealedContent()}
                 </p>
               ) : (
@@ -316,7 +325,7 @@ function FlashcardMode({ cards, setId, exitUrl }: FlashcardModeProps) {
             Flip
           </Button>
           <Button variant="primary" size="sm" onClick={handleNext}>
-            {currentIndex >= cards.length - 1 ? 'Finish' : 'Next'}
+            {currentIndex >= deck.length - 1 ? 'Finish' : 'Next'}
           </Button>
         </div>
 

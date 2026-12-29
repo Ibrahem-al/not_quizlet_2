@@ -19,6 +19,7 @@ export function PhotoImportModal({ isOpen, onClose, onImportCards }: PhotoImport
   const [statusText, setStatusText] = useState('Initializing OCR...');
   const [rawText, setRawText] = useState('');
   const [pairs, setPairs] = useState<{ term: string; definition: string }[]>([]);
+  const [error, setError] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -30,6 +31,7 @@ export function PhotoImportModal({ isOpen, onClose, onImportCards }: PhotoImport
     setStatusText('Initializing OCR...');
     setRawText('');
     setPairs([]);
+    setError('');
   }, []);
 
   const handleClose = useCallback(() => {
@@ -39,6 +41,7 @@ export function PhotoImportModal({ isOpen, onClose, onImportCards }: PhotoImport
 
   const handleFileSelect = useCallback((file: File) => {
     if (!file.type.startsWith('image/')) return;
+    setError('');
     setImageFile(file);
     const reader = new FileReader();
     reader.onload = () => setImagePreview(reader.result as string);
@@ -88,7 +91,7 @@ export function PhotoImportModal({ isOpen, onClose, onImportCards }: PhotoImport
       setStep('preview');
     } catch (err) {
       console.error('OCR failed:', err);
-      setStatusText('OCR failed. Please try again.');
+      setError('Reading text from photos is not available right now. Type the cards in instead.');
       setStep('upload');
     }
   }, [imageFile]);
@@ -161,8 +164,15 @@ export function PhotoImportModal({ isOpen, onClose, onImportCards }: PhotoImport
             onChange={(e) => {
               const file = e.target.files?.[0];
               if (file) handleFileSelect(file);
+              e.target.value = ''; // so the same photo can be picked again
             }}
           />
+
+          {error && (
+            <p role="alert" className="text-sm" style={{ color: 'var(--color-danger)' }}>
+              {error}
+            </p>
+          )}
 
           {imagePreview && (
             <div className="flex gap-2 justify-end">

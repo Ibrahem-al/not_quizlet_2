@@ -137,7 +137,7 @@ function PlayerRoom({ code, name }: { code: string; name: string }) {
   const navigate = useNavigate();
   const [engine] = useState(() => new BuzzerPlayer(code, name));
   const snap = useSyncExternalStore(engine.subscribe, engine.getSnapshot);
-  const [noHost, setNoHost] = useState(false);
+  const [stuck, setStuck] = useState(false);
   const [lostShownFor, setLostShownFor] = useState<number | null>(null);
 
   useEffect(() => {
@@ -145,12 +145,26 @@ function PlayerRoom({ code, name }: { code: string; name: string }) {
     return () => engine.dispose();
   }, [engine]);
 
-  // No host after a few seconds → the code is probably wrong.
+  // Phones drop messages while locked, so catch up when the page is back.
   useEffect(() => {
-    if (snap.status !== 'connected' || snap.hostSeen) return;
-    const t = setTimeout(() => setNoHost(true), NO_HOST_AFTER_MS);
-    return () => clearTimeout(t);
-  }, [snap.status, snap.hostSeen]);
+    const onVisibility = () => {
+      if (!document.hidden) engine.resync();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [engine]);
+
+  // Not in after a few seconds: no host means the code is probably wrong, a
+  // host that doesn't answer means the room is probably full.
+  const waiting = snap.status === 'connected' && snap.view === 'connecting';
+  useEffect(() => {
+    if (!waiting) return;
+    const t = setTimeout(() => setStuck(true), NO_HOST_AFTER_MS);
+    return () => {
+      clearTimeout(t);
+      setStuck(false);
+    };
+  }, [waiting, snap.hostSeen]);
 
   // Short host blips (a projector laptop switching Wi-Fi) don't flash a banner.
   useEffect(() => {
@@ -178,10 +192,10 @@ function PlayerRoom({ code, name }: { code: string; name: string }) {
         <div className="relative flex flex-col flex-1">
           <header className="flex items-center justify-between gap-2 mb-3">
             <div className="flex items-center gap-2 min-w-0">
-              <Avatar name={name} color={engine.color} size={34} />
+              <Avatar name={snap.name} color={engine.color} size={34} />
               <div className="min-w-0">
                 <div className="font-extrabold truncate" style={{ color: '#fff' }}>
-                  {name}
+                  {snap.name}
                 </div>
                 <div className="text-xs font-semibold" style={{ color: STAGE.sub }}>
                   Game {code}
@@ -225,7 +239,7 @@ function PlayerRoom({ code, name }: { code: string; name: string }) {
             </div>
           )}
 
-          <PlayerBody snap={snap} engine={engine} noHost={noHost} name={name} code={code} onLeave={leave} />
+          <PlayerBody snap={snap} engine={engine} stuck={stuck} code={code} onLeave={leave} />
         </div>
       </div>
     </div>
@@ -235,15 +249,13 @@ function PlayerRoom({ code, name }: { code: string; name: string }) {
 function PlayerBody({
   snap,
   engine,
-  noHost,
-  name,
+  stuck,
   code,
   onLeave,
 }: {
   snap: PlayerSnapshot;
   engine: BuzzerPlayer;
-  noHost: boolean;
-  name: string;
+  stuck: boolean;
   code: string;
   onLeave: () => void;
 }) {
@@ -260,7 +272,16 @@ function PlayerBody({
           </Center>
         );
       }
-      if (noHost && !snap.hostSeen) {
+      if (stuck && snap.hostSeen) {
+        return (
+          <Center>
+            <Title>Still waiting to get in</Title>
+            <Sub>The room may be full. We'll keep trying, or you can check the code.</Sub>
+            <StageLinkButton onClick={onLeave}>Change code</StageLinkButton>
+          </Center>
+        );
+      }
+      if (stuck) {
         return (
           <Center>
             <Title>No game with that code</Title>
@@ -279,7 +300,7 @@ function PlayerBody({
         </Center>
       );
     case 'lobby':
-      return <LobbyView name={name} color={engine.color} title={snap.title} />;
+      return <LobbyView name={snap.name} color={engine.color} title={snap.title} />;
     case 'starting':
       return (
         <Center>

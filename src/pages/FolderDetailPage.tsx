@@ -21,12 +21,8 @@ import { useFolderStore } from '@/stores/useFolderStore';
 import { useSetStore } from '@/stores/useSetStore';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { isSupabaseConfigured } from '@/lib/supabase';
-import {
-  generateFolderShareToken,
-  getFolderShareLinkErrorMessage,
-  removeFolderShareToken,
-  syncFolderTreeToCloud,
-} from '@/lib/cloudSync';
+import { getFolderShareLinkErrorMessage } from '@/lib/cloudSync';
+import { copyText, shareFolder, unshareFolder } from '@/lib/sharing';
 import { useToastStore } from '@/stores/useToastStore';
 import PageTransition from '@/components/layout/PageTransition';
 import SetCard from '@/components/SetCard';
@@ -39,8 +35,15 @@ const COLOR_KEYS = Object.keys(FOLDER_COLORS) as FolderColor[];
 function FolderDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { folders, updateFolder, removeFolder, addFolder, getDescendantIds } = useFolderStore();
-  const { sets, addSet, updateSet, removeSet } = useSetStore();
+  const { folders, loadFolders, updateFolder, removeFolder, addFolder, getDescendantIds } =
+    useFolderStore();
+  const { sets, loadSets, addSet, updateSet, removeSet } = useSetStore();
+  const [loaded, setLoaded] = useState(false);
+
+  // Opened directly or refreshed: nothing else has loaded the library yet.
+  useEffect(() => {
+    void Promise.allSettled([loadFolders(), loadSets()]).then(() => setLoaded(true));
+  }, [loadFolders, loadSets]);
   const user = useAuthStore((s) => s.user);
   const addToast = useToastStore((s) => s.addToast);
 
@@ -136,8 +139,8 @@ function FolderDetailPage() {
       for (const s of setsToDelete) {
         await removeSet(s.id);
       }
-      // Delete all descendant folders
-      const descIds = getDescendantIds(folder.id);
+      // Delete all descendant folders, deepest first
+      const descIds = getDescendantIds(folder.id).reverse();
       for (const did of descIds) {
         await removeFolder(did);
       }
@@ -223,36 +226,35 @@ function FolderDetailPage() {
 
     try {
       if (folder.shareToken) {
-        await removeFolderShareToken(folder.id);
-        await updateFolder({ ...folder, shareToken: undefined, updatedAt: Date.now() });
+        await unshareFolder(folder.id);
         addToast('info', 'Share link removed.');
       } else {
-        await syncFolderTreeToCloud(
-          folder.id,
-          folders.map((f) => ({ ...f, userId: user.id })),
-          sets.map((s) => ({ ...s, userId: user.id })),
+        const { token, failed } = await shareFolder(folder.id, getDescendantIds(folder.id), sets);
+        const copied = await copyText(`${window.location.origin}/shared/folder/${token}`);
+        addToast(
+          'success',
+          copied
+            ? 'Share link created and copied to clipboard!'
+            : 'Share link created. Use Copy Link to copy it.',
         );
-        const token = await generateFolderShareToken({ ...folder, userId: user.id });
-        await updateFolder({ ...folder, shareToken: token, updatedAt: Date.now() });
-        const url = `${window.location.origin}/shared/folder/${token}`;
-        await navigator.clipboard.writeText(url).catch(() => {});
-        addToast('success', 'Share link created and copied to clipboard!');
+        if (failed.length > 0) {
+          addToast(
+            'warning',
+            `Not visible to others yet, because uploading failed: ${failed.join(', ')}`,
+          );
+        }
       }
     } catch (error) {
       addToast('error', getFolderShareLinkErrorMessage(error));
     } finally {
       setSharing(false);
     }
-  }, [folder, user, folders, sets, updateFolder, addToast]);
+  }, [folder, user, sets, getDescendantIds, addToast]);
 
   const handleCopyShareLink = useCallback(async () => {
     if (!shareUrl) return;
-    try {
-      await navigator.clipboard.writeText(shareUrl);
-      addToast('success', 'Link copied to clipboard!');
-    } catch {
-      addToast('error', 'Failed to copy link.');
-    }
+    if (await copyText(shareUrl)) addToast('success', 'Link copied to clipboard!');
+    else addToast('error', 'Failed to copy link.');
   }, [shareUrl, addToast]);
 
   // Breadcrumb: find parent chain
@@ -265,6 +267,16 @@ function FolderDetailPage() {
     }
     return crumbs;
   }, [folder, folders]);
+
+  if (!folder && !loaded) {
+    return (
+      <PageTransition>
+        <div className="flex items-center justify-center min-h-[50vh]">
+          <Loader2 size={32} className="animate-spin" style={{ color: 'var(--color-primary)' }} />
+        </div>
+      </PageTransition>
+    );
+  }
 
   if (!folder) {
     return (

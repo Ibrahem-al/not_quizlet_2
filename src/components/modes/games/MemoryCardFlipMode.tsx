@@ -1,9 +1,8 @@
-import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
+import { useState, useCallback, useRef, useEffect } from 'react';
 import { motion, useReducedMotion, type Variants } from 'framer-motion';
 import type { Card } from '@/types';
 import { useNavigate } from 'react-router-dom';
 import { shuffleArray, normalizeAnswer, fairRepeatCards } from '@/lib/utils';
-import { buildEquivalenceGroups } from '@/lib/equivalence';
 import { submitScore } from '@/lib/gameRecords';
 import { playSound } from '@/lib/gameSounds';
 import { Button } from '@/components/ui/Button';
@@ -53,11 +52,39 @@ interface MemoryCardFlipModeProps {
 interface MemoryCard {
   id: string;
   pairId: string;
-  originalCardId: string;
   type: 'term' | 'definition';
   content: string;
+  /** Normalized content: tiles that look the same are interchangeable. */
+  face: string;
   isFlipped: boolean;
   isMatched: boolean;
+}
+
+/** Whether two tiles go together: they show a term and a definition that belong
+ *  to one card, and the tiles left over can still all be paired up. Without the
+ *  second check, cards sharing both a term and a definition could strand tiles. */
+function isMatch(a: MemoryCard, b: MemoryCard, board: MemoryCard[]): boolean {
+  if (a.type === b.type) return false;
+  const defFaces = new Map(board.filter((c) => c.type === 'definition').map((c) => [c.pairId, c.face]));
+  const pairs = new Set(
+    board.filter((c) => c.type === 'term').map((c) => JSON.stringify([c.face, defFaces.get(c.pairId)])),
+  );
+  const fits = (t: MemoryCard, d: MemoryCard) => pairs.has(JSON.stringify([t.face, d.face]));
+  if (!(a.type === 'term' ? fits(a, b) : fits(b, a))) return false;
+
+  const rest = board.filter((c) => !c.isMatched && c.id !== a.id && c.id !== b.id);
+  const defs = rest.filter((c) => c.type === 'definition');
+  const takenBy = new Map<string, MemoryCard>();
+  const place = (t: MemoryCard, tried: Set<string>): boolean =>
+    defs.some((d) => {
+      if (tried.has(d.id) || !fits(t, d)) return false;
+      tried.add(d.id);
+      const holder = takenBy.get(d.id);
+      if (holder && !place(holder, tried)) return false;
+      takenBy.set(d.id, t);
+      return true;
+    });
+  return rest.filter((c) => c.type === 'term').every((t) => place(t, new Set()));
 }
 
 function formatTime(s: number): string {
@@ -90,7 +117,6 @@ function MemoryCardFlipMode({ cards, setId, exitUrl }: MemoryCardFlipModeProps) 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lockTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const completeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const equivalenceGroups = useMemo(() => buildEquivalenceGroups(cards), [cards]);
   const [boardEl, setBoardEl] = useState<HTMLDivElement | null>(null);
   const [boardWidth, setBoardWidth] = useState(0);
 
@@ -105,9 +131,24 @@ function MemoryCardFlipMode({ cards, setId, exitUrl }: MemoryCardFlipModeProps) 
 
   useEffect(() => {
     if (phase !== 'playing') return;
-    timerRef.current = setInterval(() => setElapsed(Math.floor((Date.now() - startTime) / 1000)), 1000);
+    timerRef.current = setInterval(() => {
+      if (!document.hidden) setElapsed(Math.floor((Date.now() - startTime) / 1000));
+    }, 1000);
+    // The clock stops while the tab is in the background.
+    let hiddenAt = document.hidden ? Date.now() : null;
+    const onVisibility = () => {
+      if (document.hidden) {
+        hiddenAt ??= Date.now();
+      } else if (hiddenAt !== null) {
+        const away = Date.now() - hiddenAt;
+        hiddenAt = null;
+        setStartTime((t) => t + away);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [phase, startTime]);
 
@@ -134,8 +175,8 @@ function MemoryCardFlipMode({ cards, setId, exitUrl }: MemoryCardFlipModeProps) 
     fairRepeatCards(cards, count).forEach((card, i) => {
       const uid = `${card.id}-${i}`;
       pairs.push(
-        { id: `t-${uid}`, pairId: uid, originalCardId: card.id, type: 'term', content: card.term, isFlipped: false, isMatched: false },
-        { id: `d-${uid}`, pairId: uid, originalCardId: card.id, type: 'definition', content: card.definition, isFlipped: false, isMatched: false },
+        { id: `t-${uid}`, pairId: uid, type: 'term', content: card.term, face: normalizeAnswer(card.term), isFlipped: false, isMatched: false },
+        { id: `d-${uid}`, pairId: uid, type: 'definition', content: card.definition, face: normalizeAnswer(card.definition), isFlipped: false, isMatched: false },
       );
     });
 
@@ -154,21 +195,6 @@ function MemoryCardFlipMode({ cards, setId, exitUrl }: MemoryCardFlipModeProps) 
     setPhase('playing');
     playSound('go');
   }, [cards, pairCount, maxPairs]);
-
-  const checkMatch = useCallback(
-    (a: MemoryCard, b: MemoryCard) => {
-      if (a.type === b.type) return false;
-      if (a.pairId === b.pairId) return true;
-      // Equivalence-aware: any card sharing the term's normalized text matches.
-      const termCard = a.type === 'term' ? a : b;
-      const defCard = a.type === 'definition' ? a : b;
-      const original = cards.find((c) => c.id === termCard.originalCardId);
-      if (!original) return false;
-      const group = equivalenceGroups.get(normalizeAnswer(original.term)) ?? [original];
-      return group.some((c) => c.id === defCard.originalCardId);
-    },
-    [cards, equivalenceGroups],
-  );
 
   const finish = useCallback(
     (finalScore: number, seconds: number) => {
@@ -200,14 +226,14 @@ function MemoryCardFlipMode({ cards, setId, exitUrl }: MemoryCardFlipModeProps) 
       setIsLocked(true);
       if (lockTimeoutRef.current) clearTimeout(lockTimeoutRef.current);
 
-      if (checkMatch(open[0], open[1])) {
+      if (isMatch(open[0], open[1], updated)) {
         const settled = updated.map((c) => (c.id === open[0].id || c.id === open[1].id ? { ...c, isMatched: true } : c));
         const complete = settled.every((c) => c.isMatched);
         const nextStreak = streak + 1;
         const mult = comboMultiplier(nextStreak);
         const points = Math.round(MATCH_POINTS * mult);
         const newScore = score + points;
-        const columns = columnsFor(settled.length);
+        const columns = fitColumns(columnsFor(settled.length), boardWidth);
         const col = index % columns;
         const row = Math.floor(index / columns);
         const rows = Math.ceil(settled.length / columns);
@@ -230,6 +256,7 @@ function MemoryCardFlipMode({ cards, setId, exitUrl }: MemoryCardFlipModeProps) 
           if (complete) {
             if (timerRef.current) clearInterval(timerRef.current);
             const seconds = Math.floor((Date.now() - startTime) / 1000);
+            setElapsed(seconds);
             playSound('win');
             completeTimeoutRef.current = setTimeout(() => finish(newScore, seconds), 700);
           }
@@ -249,7 +276,7 @@ function MemoryCardFlipMode({ cards, setId, exitUrl }: MemoryCardFlipModeProps) 
         }, 850);
       }
     },
-    [isLocked, memoryCards, streak, score, checkMatch, push, startTime, finish],
+    [isLocked, memoryCards, streak, score, push, startTime, finish, boardWidth],
   );
 
   // ===== Setup =====
@@ -472,7 +499,9 @@ function fitColumns(columns: number, boardWidth: number): number {
   const rootPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
   const byWidth = Math.floor(boardWidth / (6.5 * rootPx));
   const byScale = Math.floor(columns / Math.max(1, rootPx / 16));
-  return Math.max(1, Math.min(columns, Math.max(byWidth, byScale)));
+  // On a phone, six columns would leave tiles about 45px wide and unreadable.
+  const readable = Math.max(2, Math.floor(boardWidth / (4.75 * rootPx)));
+  return Math.max(1, Math.min(columns, Math.max(byWidth, Math.min(byScale, readable))));
 }
 
 function columnsFor(total: number): number {

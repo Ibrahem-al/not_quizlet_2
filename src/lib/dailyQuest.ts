@@ -96,14 +96,15 @@ export function longestStreak(days: string[]): number {
   return best;
 }
 
-export function completeToday(rewardId: string): DailyState {
+/** `day` is the day the quest was started, so one that runs past midnight
+ *  still counts for the day it belongs to. */
+export function completeQuest(rewardId: string, day: string): DailyState {
   const s = readDailyState();
-  const today = todayKey();
-  const days = s.days.includes(today) ? s.days : [...s.days, today];
+  const days = s.days.includes(day) ? s.days : [...s.days, day];
   const next: DailyState = {
     days,
     best: Math.max(s.best, longestStreak(days)),
-    rewards: { ...s.rewards, [today]: s.rewards[today] ?? rewardId },
+    rewards: { ...s.rewards, [day]: s.rewards[day] ?? rewardId },
   };
   writeDailyState(next);
   return next;
@@ -159,7 +160,7 @@ export function isQuizzable(card: Card): boolean {
 }
 
 function studied(card: Card): boolean {
-  return card.history.length > 0 || card.repetition > 0;
+  return (card.history?.length ?? 0) > 0 || card.repetition > 0;
 }
 
 /** Round-robin across sets so new cards come mixed, not set by set. */
@@ -176,12 +177,14 @@ function interleave(lists: QuestPick[][]): QuestPick[] {
 }
 
 /**
- * Up to `max` cards: studied cards that are due (most overdue first), then
+ * Up to `max` cards: studied cards due any time today (most overdue first), then
  * never-studied cards interleaved across sets. `fillWithAny` (bonus rounds,
  * or when nothing is due or new) tops up with the studied cards that are
  * due soonest, so there is always something to review.
  */
 export function planQuest(sets: StudySet[], now: number, max = QUEST_SIZE, fillWithAny = true): QuestPlan {
+  // Due by calendar day: a card studied at 8pm yesterday is due this morning.
+  const endOfToday = new Date(now).setHours(24, 0, 0, 0);
   const due: { pick: QuestPick; at: number }[] = [];
   const freshBySet: QuestPick[][] = [];
   const later: { pick: QuestPick; at: number }[] = [];
@@ -193,8 +196,9 @@ export function planQuest(sets: StudySet[], now: number, max = QUEST_SIZE, fillW
       if (!isQuizzable(card)) continue;
       const pick = { setId: set.id, cardId: card.id };
       if (studied(card)) {
-        if (card.nextReviewDate <= now) due.push({ pick, at: card.nextReviewDate });
-        else later.push({ pick, at: card.nextReviewDate });
+        const at = card.nextReviewDate || 0;
+        if (at < endOfToday) due.push({ pick, at });
+        else later.push({ pick, at });
       } else {
         fresh.push(pick);
       }

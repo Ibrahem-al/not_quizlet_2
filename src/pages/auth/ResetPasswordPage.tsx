@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import type { FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff, ShieldCheck, CheckCircle } from 'lucide-react';
 import PageTransition from '@/components/layout/PageTransition';
 import { Button } from '@/components/ui/Button';
@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/Input';
 import { PasswordStrengthMeter } from '@/components/PasswordStrengthMeter';
 import { useToastStore } from '@/stores/useToastStore';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { authErrorMessage } from './authErrors';
 
 export default function ResetPasswordPage() {
   const [password, setPassword] = useState('');
@@ -18,26 +19,34 @@ export default function ResetPasswordPage() {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
   const [countdown, setCountdown] = useState(3);
+  const [linkState, setLinkState] = useState<'checking' | 'valid' | 'invalid'>('checking');
 
   const navigate = useNavigate();
   const addToast = useToastStore((s) => s.addToast);
 
+  // The emailed link signs the user in. An old or already used link comes back
+  // with an error in the address instead, and saving a password would then fail.
+  useEffect(() => {
+    if (!supabase) return;
+    let cancelled = false;
+    const linkFailed = /[#&?]error(_code)?=/.test(window.location.hash + window.location.search);
+    void supabase.auth.getSession().then(({ data }) => {
+      if (!cancelled) setLinkState(data.session && !linkFailed ? 'valid' : 'invalid');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   useEffect(() => {
     if (!success) return;
-
-    const timer = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          navigate('/signin');
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-
-    return () => clearInterval(timer);
-  }, [success, navigate]);
+    if (countdown <= 0) {
+      navigate('/', { replace: true });
+      return;
+    }
+    const timer = setTimeout(() => setCountdown(countdown - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [success, countdown, navigate]);
 
   function getConfirmError(): string {
     if (confirmPassword && confirmPassword !== password) {
@@ -88,7 +97,7 @@ export default function ResetPasswordPage() {
       });
 
       if (updateError) {
-        setError(updateError.message);
+        setError(authErrorMessage(updateError));
         return;
       }
 
@@ -164,9 +173,27 @@ export default function ResetPasswordPage() {
                 className="text-sm"
                 style={{ color: 'var(--color-text-secondary)' }}
               >
-                Your password has been reset successfully. Redirecting to sign in
-                in {countdown} second{countdown !== 1 ? 's' : ''}...
+                Your password has been reset successfully and you are signed in.
+                Opening your sets in {countdown} second{countdown !== 1 ? 's' : ''}...
               </p>
+            </div>
+          ) : linkState === 'checking' ? (
+            <p className="text-center text-sm" style={{ color: 'var(--color-text-secondary)' }}>
+              Checking your reset link...
+            </p>
+          ) : linkState === 'invalid' ? (
+            <div className="text-center flex flex-col items-center gap-4">
+              <p className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
+                This reset link has expired or was already used. Request a new one
+                and open it from the newest email.
+              </p>
+              <Link
+                to="/forgot-password"
+                className="text-sm font-medium hover:underline"
+                style={{ color: 'var(--color-primary)' }}
+              >
+                Send a new link
+              </Link>
             </div>
           ) : (
             <form onSubmit={handleSubmit} className="flex flex-col gap-4">

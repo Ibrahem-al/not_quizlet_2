@@ -97,6 +97,13 @@ export function wordLengths(text: string): number[] {
     .filter((n) => n > 0);
 }
 
+/** Whether a clue spells out its own answer. Checked word by word, so "the art" doesn't count as HEART. */
+export function clueGivesAway(clue: string, answer: string, lengths: number[]): boolean {
+  const target = foldAnswer(answer);
+  const parts = lengths.length > 1 ? [clue] : clue.split(/\s+/);
+  return parts.some((part) => foldAnswer(toAnswer(part)).includes(target));
+}
+
 interface Placement {
   entry: CrosswordEntry;
   row: number;
@@ -183,7 +190,8 @@ function shuffled<T>(arr: T[]): T[] {
 
 function attempt(entries: CrosswordEntry[], maxWords: number): Board {
   // Longest first, with a little shuffle among similar lengths.
-  const order = shuffled(entries).sort((a, b) => b.answer.length - a.answer.length + (Math.random() - 0.5) * 2.2);
+  // A big set is sampled first, or every puzzle would use the same few longest words.
+  const order = shuffled(entries).slice(0, maxWords * 4).sort((a, b) => b.answer.length - a.answer.length + (Math.random() - 0.5) * 2.2);
   const board = new Board();
   const [first, ...rest] = order;
   board.place({ entry: first, row: 0, col: 0, dir: Math.random() < 0.5 ? 'across' : 'down' });

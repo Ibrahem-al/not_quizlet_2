@@ -31,7 +31,9 @@ function isChunkLoadError(error: unknown): boolean {
     /loading chunk [\d]+ failed/i.test(message) ||
     /failed to fetch dynamically imported module/i.test(message) ||
     /error loading dynamically imported module/i.test(message) ||
-    /importing a module script failed/i.test(message)
+    /importing a module script failed/i.test(message) ||
+    /unable to preload css/i.test(message) ||
+    /not a valid javascript mime type/i.test(message)
   );
 }
 
@@ -63,7 +65,8 @@ class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
         // separate redeploys within the same tab session.
         if (now - last > CHUNK_RELOAD_COOLDOWN) {
           sessionStorage.setItem(CHUNK_RELOAD_KEY, String(now));
-          window.location.reload();
+          // The crashed page saves unsaved edits as it unmounts; let that finish.
+          setTimeout(() => window.location.reload(), 600);
           return;
         }
       } catch {

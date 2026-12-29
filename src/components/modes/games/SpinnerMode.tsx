@@ -49,8 +49,9 @@ const STAGE = {
 const SEGMENT_COLORS = ['#e5484d', '#f5a623', '#30a46c', '#0090ff', '#8e4ec6', '#e54d9a'];
 
 function extractImageSrc(html: string): string | null {
-  const match = html.match(/<img[^>]+src="([^"]+)"/);
-  return match ? match[1] : null;
+  // Parsed, not matched, so escaped URLs (&amp;) come out usable.
+  const src = new DOMParser().parseFromString(html, 'text/html').querySelector('img')?.getAttribute('src');
+  return src || null;
 }
 
 /** Pick the side to draw on a segment: an image-only side, else any image, else the term text. */
@@ -107,6 +108,8 @@ function SpinnerMode({ cards, setId, exitUrl }: SpinnerModeProps) {
   const exit = useCallback(() => navigate(exitTo), [navigate, exitTo]);
   const clipIdPrefix = useId().replace(/[^a-zA-Z0-9_-]/g, '');
 
+  // The cards in this game; `cards` can change mid-game (background sync).
+  const [deck, setDeck] = useState<Card[]>(cards);
   const [remaining, setRemaining] = useState<Card[]>(() => [...cards]);
   const [wheelCards, setWheelCards] = useState<Card[]>(() => sampleWheelCards(cards));
   const [rotation, setRotation] = useState(0);
@@ -134,7 +137,7 @@ function SpinnerMode({ cards, setId, exitUrl }: SpinnerModeProps) {
   /** Cards answered "not yet" at least once — they don't count as first-try. */
   const missedIds = useRef<Set<string>>(new Set());
 
-  const total = cards.length;
+  const total = deck.length;
   const done = total - remaining.length;
   const finished = remaining.length === 0 && total > 0;
 
@@ -302,6 +305,7 @@ function SpinnerMode({ cards, setId, exitUrl }: SpinnerModeProps) {
     lastMissedId.current = null;
     missedIds.current = new Set();
     setSpinning(false);
+    setDeck(cards);
     setRemaining([...cards]);
     setWheelCards(sampleWheelCards(cards));
     setRotation(0);
@@ -340,7 +344,8 @@ function SpinnerMode({ cards, setId, exitUrl }: SpinnerModeProps) {
       const imgSize = count <= 4 ? 54 : count <= 8 ? 38 : 26;
       const fontSize = count <= 4 ? 15 : count <= 8 ? 13 : 10;
       const maxChars = count <= 4 ? 22 : count <= 8 ? 16 : 11;
-      const text = display.text.length > maxChars ? `${display.text.slice(0, maxChars - 1)}…` : display.text;
+      const chars = Array.from(display.text);
+      const text = chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join('')}…` : display.text;
       return { card, i, path, lx, ly, rot, display, imgSize, fontSize, text, color: SEGMENT_COLORS[i % SEGMENT_COLORS.length], ax: c + r * Math.cos(a0), ay: c + r * Math.sin(a0) };
     });
   }, [wheelCards]);
@@ -376,6 +381,8 @@ function SpinnerMode({ cards, setId, exitUrl }: SpinnerModeProps) {
   }
 
   const bulbs = 24;
+  const lights = Math.min(40, total);
+  const lit = Math.floor((done * lights) / total);
 
   return (
     <div className="max-w-4xl mx-auto px-4 py-4">
@@ -392,17 +399,17 @@ function SpinnerMode({ cards, setId, exitUrl }: SpinnerModeProps) {
           boxShadow: '0 16px 40px rgba(0,0,0,0.25)',
         }}
       >
-        {/* Progress strip: one light per card */}
+        {/* Progress strip: one light per card, shared out on sets over 40 */}
         <div className="flex justify-center gap-1 flex-wrap mb-4" aria-label={`${done} of ${total} cards cleared`}>
-          {cards.slice(0, 40).map((c, i) => (
+          {Array.from({ length: lights }, (_, i) => (
             <span
-              key={c.id}
+              key={i}
               className="block rounded-full transition-colors duration-300"
               style={{
                 width: 8,
                 height: 8,
-                background: i < done ? STAGE.bulb : 'rgba(255,255,255,0.18)',
-                boxShadow: i < done ? `0 0 6px ${STAGE.bulb}` : undefined,
+                background: i < lit ? STAGE.bulb : 'rgba(255,255,255,0.18)',
+                boxShadow: i < lit ? `0 0 6px ${STAGE.bulb}` : undefined,
               }}
             />
           ))}

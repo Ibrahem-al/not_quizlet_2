@@ -342,6 +342,8 @@ export default function SwipeBlitzMode({ cards, setId, exitUrl }: ModeProps) {
   const pairIdRef = useRef(0);
   const pairStartRef = useRef(0);
   const endAtRef = useRef(0);
+  /** Last pair answered: a card still being dragged can report its swipe twice. */
+  const answeredIdRef = useRef(0);
   const flashN = useRef(0);
 
   const timers = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
@@ -414,7 +416,21 @@ export default function SwipeBlitzMode({ cards, setId, exitUrl }: ModeProps) {
   useEffect(() => {
     if (!playing) return;
     let lastSec = Math.ceil((endAtRef.current - performance.now()) / 1000);
+    // The clock stops while the tab is in the background.
+    let hiddenAt = document.hidden ? performance.now() : null;
+    const onVisibility = () => {
+      if (document.hidden) {
+        hiddenAt ??= performance.now();
+      } else if (hiddenAt !== null) {
+        const away = performance.now() - hiddenAt;
+        hiddenAt = null;
+        endAtRef.current += away;
+        pairStartRef.current += away;
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     const id = setInterval(() => {
+      if (hiddenAt !== null) return;
       const left = Math.max(0, endAtRef.current - performance.now());
       setMsLeft(left);
       const sec = Math.ceil(left / 1000);
@@ -427,7 +443,10 @@ export default function SwipeBlitzMode({ cards, setId, exitUrl }: ModeProps) {
         finishRef.current();
       }
     }, 100);
-    return () => clearInterval(id);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [playing]);
 
   const answered = right + misses.length;
@@ -440,7 +459,8 @@ export default function SwipeBlitzMode({ cards, setId, exitUrl }: ModeProps) {
 
   const answer = useCallback(
     (saysMatch: boolean) => {
-      if (!playing || !pair || reveal) return;
+      if (!playing || !pair || reveal || answeredIdRef.current === pair.id) return;
+      answeredIdRef.current = pair.id;
       const isRight = saysMatch === pair.isMatch;
       const seconds = (performance.now() - pairStartRef.current) / 1000;
       const dir: 1 | -1 = saysMatch ? 1 : -1;
@@ -495,7 +515,8 @@ export default function SwipeBlitzMode({ cards, setId, exitUrl }: ModeProps) {
   useEffect(() => {
     if (!playing) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      // A held-down key must not answer card after card.
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === 'ArrowRight') {
         e.preventDefault();
         answer(true);

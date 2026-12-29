@@ -4,8 +4,8 @@ import { useNavigate } from 'react-router-dom';
 import { KeyRound } from 'lucide-react';
 import type { Card } from '@/types';
 import type { ModeProps } from '@/components/modes/registry';
-import { hasDefinitionContent, shuffleArray, stripHtml } from '@/lib/utils';
-import { buildEquivalenceGroups, getEquivalentAnswers, gradeWrittenAnswer } from '@/lib/equivalence';
+import { hasDefinitionContent, normalizeAnswer, shuffleArray, stripHtml } from '@/lib/utils';
+import { gradeWrittenAnswer } from '@/lib/equivalence';
 import { submitScore } from '@/lib/gameRecords';
 import { playSound } from '@/lib/gameSounds';
 import StudyContent from '@/components/StudyContent';
@@ -58,9 +58,20 @@ const ART = {
 const MAX_POINTS = 300;
 const ATTEMPTS = 3;
 const MAX_TERM_LENGTH = 40;
-const MIN_POOL = 3;
+/** Matches the registry minimum for this mode. */
+const MIN_POOL = 2;
 
 const LETTER = /[\p{L}\p{N}]/u;
+/** One letter with its combining marks, so Arabic vowel marks stay on their letter. */
+const CLUSTER = /\P{M}\p{M}*|\p{M}+/gu;
+const RTL = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/;
+const LTR_LETTER = /[A-Za-z\u00c0-\u024f\u0370-\u052f]/;
+
+/** Tile direction for a word (or the whole term) by its first strong letter. */
+function dirOf(chars: string[]): 'rtl' | 'ltr' {
+  const first = chars.find((c) => LTR_LETTER.test(c) || (RTL.test(c) && LETTER.test(c) && !/\p{N}/u.test(c)));
+  return first !== undefined && RTL.test(first) ? 'rtl' : 'ltr';
+}
 
 interface Glyph {
   ch: string;
@@ -77,17 +88,32 @@ interface LockCard {
   text: string;
   words: Glyph[][];
   letterIndexes: number[];
+  dir: 'rtl' | 'ltr';
   answers: string[];
 }
 
-function buildLockCard(card: Card, groups: Map<string, Card[]>): LockCard | null {
+/** Every term (HTML) that goes with each definition. */
+function termsByDefinition(cards: Card[]): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  for (const c of cards) {
+    const key = normalizeAnswer(c.definition);
+    if (!key || !stripHtml(c.term)) continue;
+    const terms = map.get(key);
+    if (terms) terms.push(c.term);
+    else map.set(key, [c.term]);
+  }
+  return map;
+}
+
+function buildLockCard(card: Card, terms: Map<string, string[]>): LockCard | null {
   const text = stripHtml(card.term).replace(/\s+/g, ' ').trim();
-  if (!text || text.length > MAX_TERM_LENGTH) return null;
+  const chars = text.match(CLUSTER) ?? [];
+  if (!text || chars.length > MAX_TERM_LENGTH) return null;
   if (!hasDefinitionContent(card)) return null;
   const words: Glyph[][] = [[]];
   const letterIndexes: number[] = [];
   let index = 0;
-  for (const ch of Array.from(text)) {
+  for (const ch of chars) {
     if (ch === ' ') {
       words.push([]);
     } else {
@@ -98,14 +124,14 @@ function buildLockCard(card: Card, groups: Map<string, Card[]>): LockCard | null
     index += 1;
   }
   if (letterIndexes.length < 2) return null;
-  const answers = getEquivalentAnswers(card, 'term', groups).filter((a) => stripHtml(a));
   return {
     key: card.id,
     definitionHtml: card.definition,
     text,
     words: words.filter((w) => w.length > 0),
     letterIndexes,
-    answers: answers.length > 0 ? answers : [card.term],
+    dir: dirOf(chars),
+    answers: terms.get(normalizeAnswer(card.definition)) ?? [card.term],
   };
 }
 
@@ -235,6 +261,7 @@ function LockFace({
         <div
           role="img"
           aria-label={label}
+          dir={lock.dir}
           className="rounded-2xl px-2.5 py-4 flex flex-wrap justify-center"
           style={{
             background: ART.steel,
@@ -244,7 +271,7 @@ function LockFace({
           }}
         >
           {lock.words.map((word, wi) => (
-            <span key={wi} className="inline-flex flex-wrap justify-center gap-1">
+            <span key={wi} dir={dirOf(word.map((g) => g.ch))} className="inline-flex flex-wrap justify-center gap-1">
               {word.map((g) =>
                 g.letter ? (
                   <Tile
@@ -296,7 +323,7 @@ function LockFace({
 // ---------- Setup ----------
 
 function SetupScreen({ poolSize, onStart, onExit }: { poolSize: number; onStart: (size: RoundSize) => void; onExit: () => void }) {
-  const [size, setSize] = useState<RoundSize>(poolSize >= 10 ? '10' : 'all');
+  const [size, setSize] = useState<RoundSize>(poolSize > 10 ? '10' : 'all');
   const tooFew = poolSize < MIN_POOL;
   return (
     <div className="max-w-xl mx-auto px-4 py-8">
@@ -369,11 +396,10 @@ export default function LetterLockMode({ cards, setId, exitUrl }: ModeProps) {
   const lockShake = useAnimationControls();
   const exitTo = exitUrl ?? `/sets/${setId}`;
   const exit = useCallback(() => navigate(exitTo), [navigate, exitTo]);
-  const groups = useMemo(() => buildEquivalenceGroups(cards), [cards]);
-  const pool = useMemo(
-    () => cards.map((c) => buildLockCard(c, groups)).filter((c): c is LockCard => c !== null),
-    [cards, groups],
-  );
+  const pool = useMemo(() => {
+    const terms = termsByDefinition(cards);
+    return cards.map((c) => buildLockCard(c, terms)).filter((c): c is LockCard => c !== null);
+  }, [cards]);
 
   const [phase, setPhase] = useState<'config' | 'game' | 'over'>('config');
   const [roundSize, setRoundSize] = useState<RoundSize>('10');
@@ -535,7 +561,7 @@ export default function LetterLockMode({ cards, setId, exitUrl }: ModeProps) {
   useEffect(() => {
     if (phase !== 'game' || status === 'playing') return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !e.repeat) {
         e.preventDefault();
         advanceRef.current();
       }
@@ -639,6 +665,7 @@ export default function LetterLockMode({ cards, setId, exitUrl }: ModeProps) {
               <input
                 ref={inputRef}
                 type="text"
+                dir="auto"
                 value={text}
                 onChange={(e) => setText(e.target.value)}
                 placeholder="Type the term"
@@ -714,7 +741,7 @@ export default function LetterLockMode({ cards, setId, exitUrl }: ModeProps) {
               <p className="text-sm break-words" style={{ color: 'var(--color-text-secondary)' }}>
                 {status === 'solved' ? 'On to the next one.' : (
                   <>
-                    The term was <span className="font-semibold" style={{ color: 'var(--color-text)' }}>{lock.text}</span>
+                    The term was <bdi className="font-semibold" style={{ color: 'var(--color-text)' }}>{lock.text}</bdi>
                   </>
                 )}
               </p>

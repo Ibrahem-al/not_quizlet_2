@@ -399,6 +399,9 @@ function RaceToFinishMode({ cards, setId, exitUrl }: RaceToFinishModeProps) {
   const [nitro, setNitro] = useState(false);
   const [botStatus, setBotStatus] = useState<'thinking' | 'right' | 'wrong' | null>(null);
 
+  // The cards as they were at the start: a background sync mid-race must not
+  // mix old deck cards with new answer groups.
+  const raceCards = useRef({ cards, groups });
   const deckRef = useRef<Card[]>([]);
   const questionIndexRef = useRef(0);
   const questionStartRef = useRef(0);
@@ -427,15 +430,13 @@ function RaceToFinishMode({ cards, setId, exitUrl }: RaceToFinishModeProps) {
   }, [phase, winner]);
 
   /** Next card from a shuffled deck, so cards don't repeat until all are used. */
-  const nextQuestion = useCallback(
-    (cfg: RaceConfig): GameQuestion => {
-      if (deckRef.current.length === 0) deckRef.current = shuffleArray(cards);
-      const card = deckRef.current.pop()!;
-      const i = questionIndexRef.current++;
-      return buildGameQuestion(card, cards, groups, cfg.questionTypes[i % cfg.questionTypes.length], cfg.direction, i);
-    },
-    [cards, groups],
-  );
+  const nextQuestion = useCallback((cfg: RaceConfig): GameQuestion => {
+    const { cards: pool, groups: poolGroups } = raceCards.current;
+    if (deckRef.current.length === 0) deckRef.current = shuffleArray(pool);
+    const card = deckRef.current.pop()!;
+    const i = questionIndexRef.current++;
+    return buildGameQuestion(card, pool, poolGroups, cfg.questionTypes[i % cfg.questionTypes.length], cfg.direction, i);
+  }, []);
 
   const start = useCallback(
     (cfg: RaceConfig) => {
@@ -451,6 +452,7 @@ function RaceToFinishMode({ cards, setId, exitUrl }: RaceToFinishModeProps) {
       if (cfg.bot) {
         list.push({ id: 1, name: 'Bot', color: TRACK.bot, position: 0, correctCount: 0, totalCount: 0, isBot: true });
       }
+      raceCards.current = { cards, groups };
       deckRef.current = [];
       questionIndexRef.current = 0;
       setConfig(cfg);
@@ -468,7 +470,7 @@ function RaceToFinishMode({ cards, setId, exitUrl }: RaceToFinishModeProps) {
       setNitro(false);
       setPhase('countdown');
     },
-    [clearAll, nextQuestion],
+    [clearAll, nextQuestion, cards, groups],
   );
 
   // The turn flow below is plain hoisted functions: the bot turn forms a

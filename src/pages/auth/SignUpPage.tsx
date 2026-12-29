@@ -1,13 +1,15 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff, UserPlus, Mail } from 'lucide-react';
 import PageTransition from '@/components/layout/PageTransition';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { PasswordStrengthMeter } from '@/components/PasswordStrengthMeter';
+import { useAuthStore } from '@/stores/useAuthStore';
 import { useToastStore } from '@/stores/useToastStore';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { authErrorMessage } from './authErrors';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -22,6 +24,10 @@ export default function SignUpPage() {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
 
+  const navigate = useNavigate();
+  const location = useLocation();
+  const returnTo = (location.state as { returnTo?: string } | null)?.returnTo || '/';
+  const setUser = useAuthStore((s) => s.setUser);
   const addToast = useToastStore((s) => s.addToast);
 
   function validateEmail() {
@@ -52,6 +58,7 @@ export default function SignUpPage() {
       setEmailError('Please enter a valid email address.');
       return;
     }
+    setEmailError('');
 
     if (password.length < 12) {
       setError('Password must be at least 12 characters.');
@@ -66,13 +73,30 @@ export default function SignUpPage() {
     setLoading(true);
 
     try {
-      const { error: signUpError } = await supabase.auth.signUp({
+      const { data, error: signUpError } = await supabase.auth.signUp({
         email,
         password,
+        // Bring the confirmation link back to this site, not a default address.
+        options: { emailRedirectTo: window.location.origin },
       });
 
       if (signUpError) {
-        setError(signUpError.message);
+        setError(authErrorMessage(signUpError));
+        return;
+      }
+
+      // Supabase reports success for an email that already has an account, but
+      // sends no confirmation link. An empty identity list is the only sign.
+      if (data.user && data.user.identities?.length === 0) {
+        setError('An account with this email already exists. Sign in or reset your password.');
+        return;
+      }
+
+      // Email confirmation is switched off: the account is ready to use.
+      if (data.user && data.session) {
+        setUser(data.user, data.session);
+        addToast('success', 'Account created!');
+        navigate(returnTo, { replace: true });
         return;
       }
 
@@ -153,6 +177,7 @@ export default function SignUpPage() {
               </p>
               <Link
                 to="/signin"
+                state={location.state}
                 className="text-sm font-medium hover:underline"
                 style={{ color: 'var(--color-primary)' }}
               >
@@ -243,6 +268,7 @@ export default function SignUpPage() {
                 Already have an account?{' '}
                 <Link
                   to="/signin"
+                  state={location.state}
                   className="font-medium hover:underline"
                   style={{ color: 'var(--color-primary)' }}
                 >

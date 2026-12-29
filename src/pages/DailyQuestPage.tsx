@@ -6,7 +6,7 @@ import type { StudySet } from '@/types';
 import { useSetStore } from '@/stores/useSetStore';
 import { buildEquivalenceGroups } from '@/lib/equivalence';
 import { buildGameQuestion, gradeGameAnswer, type GameQuestion } from '@/lib/gameQuestions';
-import { recordReview } from '@/lib/spaced-repetition';
+import { saveReview } from '@/lib/spaced-repetition';
 import { shuffleArray } from '@/lib/utils';
 import { submitScore } from '@/lib/gameRecords';
 import { playSound } from '@/lib/gameSounds';
@@ -27,7 +27,7 @@ import { celebrate, comboMultiplier, useAnswerKeys, useEscToQuit, usePopups } fr
 import {
   QUEST_SIZE,
   addDays,
-  completeToday,
+  completeQuest,
   countUsableCards,
   currentStreak,
   dateKey,
@@ -152,7 +152,9 @@ export default function DailyQuestPage() {
 
 function DailyQuest({ sets }: { sets: StudySet[] }) {
   const navigate = useNavigate();
-  const [today] = useState(todayKey);
+  const [today, setToday] = useState(todayKey);
+  // The day the running quest was started on (it may end after midnight).
+  const [questDay, setQuestDay] = useState(today);
   const [daily, setDaily] = useState<DailyState>(readDailyState);
   const [phase, setPhase] = useState<Phase>('home');
   const [items, setItems] = useState<QuestItem[]>([]);
@@ -163,8 +165,25 @@ function DailyQuest({ sets }: { sets: StudySet[] }) {
 
   const doneToday = daily.days.includes(today);
   const usableCards = useMemo(() => countUsableCards(sets), [sets]);
-  const [now] = useState(() => Date.now());
+  const [now, setNow] = useState(() => Date.now());
   const plan = useMemo(() => planQuest(sets, now, QUEST_SIZE, true), [sets, now]);
+
+  // A page left open overnight must offer the new day's quest.
+  useEffect(() => {
+    const refresh = () => {
+      if (todayKey() === today) return;
+      setToday(todayKey());
+      setNow(Date.now());
+    };
+    const timer = setInterval(refresh, 60_000);
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [today]);
 
   const start = (asBonus: boolean) => {
     const quest = buildQuest(useSetStore.getState().sets, asBonus);
@@ -172,6 +191,7 @@ function DailyQuest({ sets }: { sets: StudySet[] }) {
     playSound('go');
     setItems(quest);
     setBonus(asBonus);
+    setQuestDay(todayKey());
     setStats(null);
     setPhase('playing');
   };
@@ -181,16 +201,16 @@ function DailyQuest({ sets }: { sets: StudySet[] }) {
     setBest(submitScore('daily-quest', run.bonus ? 'bonus' : 'all', run.score));
     if (!run.bonus) {
       const r = pickReward();
-      const next = completeToday(r.id);
+      const next = completeQuest(r.id, questDay);
       setDaily(next);
-      setReward(rewardById(next.rewards[today]) ?? r);
+      setReward(rewardById(next.rewards[questDay]) ?? r);
       setPhase('chest');
     } else {
       setPhase('results');
     }
   };
 
-  if (usableCards === 0) {
+  if (usableCards === 0 && phase === 'home') {
     return (
       <div className="max-w-xl mx-auto px-4 py-10">
         <SceneCard compact>
@@ -673,29 +693,13 @@ function QuestRun({
   const [points, setPoints] = useState<number | null>(null);
   const [mood, setMood] = useState<MascotMood>('idle');
   const { popups, push, remove } = usePopups();
-  // Reviews are written one after another so each reads the set the previous
-  // one saved (two answers from the same set must not clobber each other).
-  const saveChain = useRef<Promise<void>>(Promise.resolve());
+  const questionStart = useRef(0);
+  useEffect(() => {
+    questionStart.current = Date.now();
+  }, [index]);
 
   const item = items[index];
   const question = item?.question ?? null;
-
-  const saveReview = useCallback((setId: string, cardId: string, ok: boolean) => {
-    saveChain.current = saveChain.current
-      .then(async () => {
-        const store = useSetStore.getState();
-        const latest = store.sets.find((s) => s.id === setId);
-        if (!latest) return;
-        const idx = latest.cards.findIndex((c) => c.id === cardId);
-        if (idx < 0) return;
-        const updatedCards = latest.cards.slice();
-        updatedCards[idx] = recordReview(latest.cards[idx], ok ? 4 : 1, 'game');
-        await store.updateSet({ ...latest, cards: updatedCards, updatedAt: Date.now() }, { background: true });
-      })
-      .catch(() => {
-        // a failed local write shouldn't break the quest
-      });
-  }, []);
 
   const answer = useCallback(
     (a: { written: string } | { option: string } | { tf: boolean }) => {
@@ -703,7 +707,7 @@ function QuestRun({
       const ok = gradeGameAnswer(item.question, a);
       if ('option' in a) setSelected(a.option);
       setFeedback(ok ? 'correct' : 'wrong');
-      saveReview(item.setId, item.cardId, ok);
+      saveReview(item.setId, item.cardId, ok ? 4 : 1, 'game', Date.now() - questionStart.current);
       if (ok) {
         const nextStreak = streak + 1;
         const gained = Math.round(POINTS_PER_CORRECT * comboMultiplier(nextStreak));
@@ -722,7 +726,7 @@ function QuestRun({
         playSound('wrong');
       }
     },
-    [item, feedback, streak, saveReview, push],
+    [item, feedback, streak, push],
   );
 
   const onOption = useCallback((option: string) => answer({ option }), [answer]);

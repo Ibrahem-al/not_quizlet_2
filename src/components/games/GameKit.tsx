@@ -349,6 +349,12 @@ export function QuestionPanel({
 }) {
   const reduce = useReducedMotion();
   const [text, setText] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  // autoFocus does nothing on a disabled input, so focus it when the countdown ends.
+  useEffect(() => {
+    if (!disabled && !feedback) inputRef.current?.focus();
+  }, [disabled, feedback]);
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -381,7 +387,13 @@ export function QuestionPanel({
       {question.type === 'written' && (
         <form onSubmit={submit} className="flex gap-2">
           <input
+            ref={inputRef}
             type="text"
+            dir="auto"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
             value={text}
             onChange={(e) => setText(e.target.value)}
             placeholder="Your answer"
@@ -477,9 +489,14 @@ export function QuestionPanel({
                   {feedback === 'correct' && points ? ` +${points}` : ''}
                 </p>
                 {feedback === 'wrong' && (
-                  <p className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
-                    Answer: <span className="font-semibold" style={{ color: 'var(--color-text)' }}>{stripHtml(question.correctAnswers[0])}</span>
-                  </p>
+                  <div className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
+                    Answer:{' '}
+                    {stripHtml(question.correctAnswers[0]) ? (
+                      <span className="font-semibold" dir="auto" style={{ color: 'var(--color-text)' }}>{stripHtml(question.correctAnswers[0])}</span>
+                    ) : (
+                      <StudyContent html={question.correctAnswers[0]} className="mt-1" />
+                    )}
+                  </div>
                 )}
               </div>
             </div>

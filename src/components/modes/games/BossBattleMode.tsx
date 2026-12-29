@@ -30,6 +30,7 @@ import {
   celebrate,
   comboMultiplier,
   formatMultiplier,
+  ownsEnterKey,
   useAnswerKeys,
   useEscToQuit,
   usePopups,
@@ -345,7 +346,7 @@ function Arena({
               <Zap size={20} fill="currentColor" />
             </span>
             <span className="font-extrabold text-sm sm:text-base leading-tight" style={{ color: '#fff', fontFamily: 'var(--font-display)' }}>
-              The boss uses: {special}!
+              The boss uses: <bdi>{special}</bdi>!
             </span>
           </motion.div>
         )}
@@ -536,6 +537,8 @@ export default function BossBattleMode({ cards, setId, exitUrl }: ModeProps) {
   const movesRef = useRef<Move[]>([]);
   const moveSerial = useRef(0);
   const questionStart = useRef(0);
+  /** Last turn already left: "Next turn" stays clickable while its panel animates out. */
+  const leftTurn = useRef(0);
   const timers = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const later = useCallback((fn: () => void, ms: number) => {
     const t = setTimeout(() => {
@@ -598,6 +601,7 @@ export default function BossBattleMode({ cards, setId, exitUrl }: ModeProps) {
       timers.current.clear();
       deckRef.current = shuffleArray(cards);
       deckPos.current = 0;
+      leftTurn.current = 0;
       movesRef.current = [];
       const max = bossMaxHp(cards.length, BOSSES[cfg.boss].hpFactor);
       setConfig(cfg);
@@ -618,6 +622,7 @@ export default function BossBattleMode({ cards, setId, exitUrl }: ModeProps) {
       setLastPoints(null);
       setMood('idle');
       setBossHurt(false);
+      setHurtFlash(0);
       setEnding(false);
       setMissed([]);
       setBest(undefined);
@@ -646,7 +651,8 @@ export default function BossBattleMode({ cards, setId, exitUrl }: ModeProps) {
   }, [phase, bossDef.accent]);
 
   const advance = useCallback(() => {
-    if (!config || !turn) return;
+    if (!config || !turn || leftTurn.current === turn.n) return;
+    leftTurn.current = turn.n;
     setTurn(makeTurn(turn.n + 1, config));
     setFeedback(null);
     setSelected(null);
@@ -743,7 +749,8 @@ export default function BossBattleMode({ cards, setId, exitUrl }: ModeProps) {
             playSound('boost');
             push({ text: 'Blocked!', color: '#7cd8ff', x: 12, y: 36 });
           } else {
-            setHeroHp(newHero);
+            // From the current HP: a heal may have landed since the answer.
+            setHeroHp((h) => Math.max(0, h - hit));
             setHurtFlash((f) => f + 1);
             playSound('crumble');
             push({ text: `-${hit}`, color: '#ff6b6b', x: 16, y: 36 });
@@ -792,7 +799,7 @@ export default function BossBattleMode({ cards, setId, exitUrl }: ModeProps) {
   useEffect(() => {
     if (!playing || feedback !== 'wrong' || ending) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !e.repeat && !ownsEnterKey(e.target)) {
         e.preventDefault();
         advance();
       }

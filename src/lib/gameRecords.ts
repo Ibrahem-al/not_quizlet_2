@@ -10,7 +10,8 @@ type Records = Record<string, number>;
 
 function read(): Records {
   try {
-    return JSON.parse(localStorage.getItem(KEY) || '{}') as Records;
+    const parsed: unknown = JSON.parse(localStorage.getItem(KEY) || '{}');
+    return parsed && typeof parsed === 'object' ? (parsed as Records) : {};
   } catch {
     return {};
   }

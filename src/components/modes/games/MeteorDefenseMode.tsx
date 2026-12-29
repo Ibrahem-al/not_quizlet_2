@@ -4,8 +4,8 @@ import { useNavigate } from 'react-router-dom';
 import { Shield } from 'lucide-react';
 import type { AnswerDirection, Card } from '@/types';
 import type { ModeProps } from '@/components/modes/registry';
-import { fairRepeatCards, isImageOnly, stripHtml } from '@/lib/utils';
-import { buildEquivalenceGroups, getEquivalentAnswers, gradeWrittenAnswer } from '@/lib/equivalence';
+import { fairRepeatCards, stripHtml } from '@/lib/utils';
+import { buildEquivalenceGroups, foldTypedAnswer, getEquivalentAnswers, gradeWrittenAnswer } from '@/lib/equivalence';
 import { submitScore } from '@/lib/gameRecords';
 import { playSound } from '@/lib/gameSounds';
 import StudyContent from '@/components/StudyContent';
@@ -78,10 +78,10 @@ interface Config {
 
 interface Target {
   key: string;
-  promptHtml: string;
   /** Truncated plain text for the meteor label ('' when image-only). */
   promptText: string;
-  promptImage: boolean;
+  /** The prompt's pictures as <img> tags, '' when it has none. */
+  promptImage: string;
   answers: string[];
   answerText: string;
 }
@@ -129,12 +129,11 @@ function buildTargets(cards: Card[], groups: Map<string, Card[]>, direction: Ans
     const answerText = stripHtml(answerHtml);
     if (!answerText) return; // image-only answers can't be typed
     const promptText = stripHtml(promptHtml);
-    const promptImage = !promptText && isImageOnly(promptHtml);
+    const promptImage = (promptHtml.match(/<img\b[^>]*>/gi) ?? []).join('');
     if (!promptText && !promptImage) return;
     const answers = getEquivalentAnswers(card, answerSide, groups).filter((a) => stripHtml(a));
     out.push({
       key: `${card.id}-${answerSide}`,
-      promptHtml,
       promptText: truncate(promptText, 48),
       promptImage,
       answers: answers.length > 0 ? answers : [answerHtml],
@@ -330,7 +329,8 @@ function MeteorView({ m }: { m: Meteor }) {
       </div>
       {m.state !== 'landed' && (
         <div className={`md-label${danger ? ' md-danger' : ''}${m.state === 'blasted' ? ' md-fade' : ''}`}>
-          {m.target.promptImage ? <StudyContent html={m.target.promptHtml} className="md-thumb" /> : m.target.promptText}
+          {m.target.promptImage && <StudyContent html={m.target.promptImage} className="md-thumb" />}
+          {m.target.promptText && <span dir="auto">{m.target.promptText}</span>}
         </div>
       )}
     </div>
@@ -562,6 +562,7 @@ export default function MeteorDefenseMode({ cards, setId, exitUrl }: ModeProps) 
       const speed = Math.pow(0.92, g.wave) * Math.max(0.8, 1 - g.streak * 0.02);
 
       for (const m of g.meteors) {
+        if (g.over) break; // the last shield is gone; nothing else can land
         if (m.state !== 'falling') continue;
         m.t += dt / m.duration;
         if (m.t >= 1) {
@@ -662,7 +663,13 @@ export default function MeteorDefenseMode({ cards, setId, exitUrl }: ModeProps) 
     const g = runRef.current;
     if (!playing || g.over || !text.trim() || !config) return;
     const candidates = g.meteors.filter((m) => m.state === 'falling').sort((a, b) => b.t - a.t);
-    const hit = candidates.find((m) => gradeWrittenAnswer(text, m.target.answers));
+    // An exact answer beats a near miss: typing "colon" must not hit a lower "color".
+    const typed = foldTypedAnswer(text);
+    const hit =
+      candidates.find((m) => m.target.answers.some((a) => foldTypedAnswer(stripHtml(a)) === typed)) ??
+      candidates.find((m) => gradeWrittenAnswer(text, m.target.answers));
+    // Tapping Fire takes focus from the field, which would close a phone's keyboard.
+    inputRef.current?.focus();
     if (!hit) {
       g.streak = 0;
       g.typedWrong += 1;
@@ -863,6 +870,7 @@ export default function MeteorDefenseMode({ cards, setId, exitUrl }: ModeProps) 
         <input
           ref={inputRef}
           type="text"
+          dir="auto"
           value={text}
           onChange={(e) => setText(e.target.value)}
           disabled={!playing}

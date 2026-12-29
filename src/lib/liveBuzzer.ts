@@ -3,7 +3,7 @@ import type { AnswerDirection, Card, QuestionType } from '@/types';
 import { supabase } from '@/lib/supabase';
 import { buildEquivalenceGroups } from '@/lib/equivalence';
 import { buildGameQuestion, isCorrectOption } from '@/lib/gameQuestions';
-import { fairRepeatCards, hasContent, stripHtml } from '@/lib/utils';
+import { fairRepeatCards, hasDefinitionContent, hasTermContent, stripHtml } from '@/lib/utils';
 
 // ============================================================
 // Buzzer Battle — live classroom game over Supabase Realtime.
@@ -45,6 +45,7 @@ const MAX_QUESTION_BYTES = 150_000;
 const MAX_PLAYER_MSG = 4_000;
 const MAX_HOST_MSG = 400_000;
 const HELLO_COOLDOWN_MS = 1500;
+const REOPEN_DELAY_MS = 2000;
 
 /** Player colors: saturated, readable with white text. */
 export const PLAYER_COLORS = [
@@ -156,13 +157,18 @@ export interface LiveQuestion {
   correct: number[];
 }
 
+/** Both sides are needed, or a question would show a blank prompt or answer. */
+export function isPlayableCard(card: Card): boolean {
+  return hasTermContent(card) && hasDefinitionContent(card);
+}
+
 export function buildLiveQuestions(
   cards: Card[],
   count: number,
   types: QuestionType[],
   direction: AnswerDirection,
 ): LiveQuestion[] {
-  const usable = cards.filter(hasContent);
+  const usable = cards.filter(isPlayableCard);
   if (usable.length < 2 || types.length === 0) return [];
   const groups = buildEquivalenceGroups(usable);
   const picked = fairRepeatCards(usable, count);
@@ -230,7 +236,13 @@ export interface PodiumEntry {
   rank: number;
 }
 
-export type HostMsg =
+/** Sent with every resync so a rejoining player sees the host's record of them. */
+interface PlayerRecord {
+  name: string;
+  score: number;
+}
+
+export type HostMsg = { me?: PlayerRecord } & (
   | { t: 'lobby'; title: string; to?: string }
   | { t: 'starting'; total: number; to?: string }
   | {
@@ -253,7 +265,8 @@ export type HostMsg =
   | { t: 'skip'; q: number }
   | { t: 'final'; podium: PodiumEntry[]; players: number; results: Record<string, { score: number; rank: number }>; to?: string }
   | { t: 'kick'; id: string }
-  | { t: 'end' };
+  | { t: 'end' }
+);
 
 export type PlayerMsg =
   | { t: 'hello'; id: string }
@@ -319,6 +332,17 @@ const SIGN_ALGO = { name: 'ECDSA', hash: 'SHA-256' } as const;
 interface Signer {
   pk: string | null;
   sign: (data: string) => Promise<string | undefined>;
+}
+
+/** One key per identity, even when connect() runs twice at once (StrictMode). */
+const signers = new Map<string, Promise<Signer>>();
+function getSigner(storageKey: string): Promise<Signer> {
+  let signer = signers.get(storageKey);
+  if (!signer) {
+    signer = loadOrCreateSigner(storageKey);
+    signers.set(storageKey, signer);
+  }
+  return signer;
 }
 
 /** Keys persist per tab (sessionStorage) so a reload keeps the same identity. */
@@ -460,8 +484,9 @@ class LiveChannel {
       }
       opts.onPresence(out);
     });
+    this.channel = ch;
     ch.subscribe((status) => {
-      if (this.closed) return;
+      if (this.closed || this.channel !== ch) return;
       if (status === 'SUBSCRIBED') {
         this.everConnected = true;
         opts.onStatus('connected');
@@ -469,10 +494,14 @@ class LiveChannel {
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
         opts.onStatus(this.everConnected ? 'reconnecting' : 'error');
       } else if (status === 'CLOSED') {
+        // Closed by the server: the library won't rejoin by itself.
+        this.channel = null;
         opts.onStatus('reconnecting');
+        setTimeout(() => {
+          if (!this.closed) void this.open();
+        }, REOPEN_DELAY_MS);
       }
     });
-    this.channel = ch;
   }
 
   isJoined(): boolean {
@@ -588,6 +617,10 @@ interface HostPersisted {
   durationMs: number;
   counts: number[];
   results: Record<string, PlayerResult>;
+  /** The open question, so a host reload doesn't throw its answers away. */
+  openedAt?: number;
+  endsAt?: number;
+  answers?: [string, { choice: number; elapsed: number }][];
 }
 
 export class BuzzerHost extends Store<HostSnapshot> {
@@ -606,6 +639,7 @@ export class BuzzerHost extends Store<HostSnapshot> {
   private counts: number[] = [];
   private results: Record<string, PlayerResult> = {};
   private lastHello = new Map<string, number>();
+  private outbox: Promise<void> = Promise.resolve();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   private gen = 0;
@@ -655,8 +689,11 @@ export class BuzzerHost extends Store<HostSnapshot> {
     this.durationMs = s.durationMs;
     this.counts = s.counts;
     this.results = s.results;
+    this.openedAt = s.openedAt ?? 0;
+    this.endsAt = s.endsAt ?? 0;
+    this.answers = new Map(s.answers ?? []);
     for (const p of s.players) this.players.set(p.id, { ...p, online: false });
-    // A reload mid-question closes that question; a countdown goes back to it.
+    // A reload during the countdown goes back to the lobby.
     if (this.phase === 'countdown') this.phase = 'lobby';
   }
 
@@ -664,8 +701,9 @@ export class BuzzerHost extends Store<HostSnapshot> {
   async connect(): Promise<void> {
     const gen = ++this.gen;
     this.disposed = false;
-    this.signer = await loadOrCreateSigner(`${this.storageKey}_key`);
+    const signer = await getSigner(`${this.storageKey}_key`);
     if (gen !== this.gen || this.disposed) return;
+    this.signer = signer;
     this.channel?.close();
     this.channel = new LiveChannel({
       code: this.code,
@@ -680,14 +718,19 @@ export class BuzzerHost extends Store<HostSnapshot> {
       },
     });
     const opening = this.channel.open();
-    if (this.phase === 'question') this.finishQuestion();
+    // Reloaded mid-question: carry on until its deadline, or score it if that passed.
+    if (this.phase === 'question') {
+      const left = this.endsAt + ANSWER_GRACE_MS - Date.now();
+      if (left > 0) this.timer = setTimeout(() => this.finishQuestion(), left);
+      else this.finishQuestion();
+    }
     this.emit();
     await opening;
   }
 
   private onConnected() {
-    // Re-announce the current state to anyone already waiting.
-    if (this.phase === 'lobby') void this.broadcast({ t: 'lobby', title: this.title });
+    // Re-announce the current state: anything sent while offline was lost.
+    void this.broadcast(this.stateMsg());
   }
 
   dispose() {
@@ -789,6 +832,7 @@ export class BuzzerHost extends Store<HostSnapshot> {
   finish() {
     this.clearTimer();
     this.phase = 'final';
+    this.rerank();
     void this.broadcast(this.finalMsg());
     this.emit();
   }
@@ -809,10 +853,14 @@ export class BuzzerHost extends Store<HostSnapshot> {
 
   kick(id: string) {
     if (!this.players.has(id)) return;
+    const answer = this.answers.get(id);
+    if (answer) this.counts = this.counts.map((c, i) => (i === answer.choice ? c - 1 : c));
     this.players.delete(id);
     this.kicked.add(id);
     this.answers.delete(id);
+    if (this.phase === 'reveal' || this.phase === 'leaderboard' || this.phase === 'final') this.rerank();
     void this.broadcast({ t: 'kick', id });
+    this.closeIfAllAnswered();
     this.emit();
   }
 
@@ -828,6 +876,19 @@ export class BuzzerHost extends Store<HostSnapshot> {
     } catch {
       // ignore
     }
+  }
+
+  private rerank() {
+    for (const { player, rank } of rankPlayers([...this.players.values()])) player.rank = rank;
+  }
+
+  /** End the question early once every connected player has answered. */
+  private closeIfAllAnswered() {
+    if (this.phase !== 'question') return;
+    const online = [...this.players.values()].filter((p) => p.online);
+    if (online.length === 0 || !online.every((p) => this.answers.has(p.id))) return;
+    this.clearTimer();
+    this.timer = setTimeout(() => this.finishQuestion(), 700);
   }
 
   // ----- Messages -----
@@ -879,16 +940,27 @@ export class BuzzerHost extends Store<HostSnapshot> {
     };
   }
 
-  private async broadcast(msg: HostMsg) {
-    if (!this.channel) return;
+  /** Signing is async, so sends are chained to leave in the order they were made. */
+  private broadcast(msg: HostMsg): Promise<void> {
     const b = JSON.stringify(msg);
-    const s = await this.signer.sign(b);
-    this.channel?.send({ f: 'h', b, s });
+    this.outbox = this.outbox.then(async () => {
+      if (!this.channel) return;
+      const s = await this.signer.sign(b);
+      this.channel?.send({ f: 'h', b, s });
+    }).catch(() => {});
+    return this.outbox;
   }
 
   private async onEnvelope(env: Envelope) {
     if (env.f !== 'p' || !env.id || !ID_RE.test(env.id)) return;
-    if (this.kicked.has(env.id)) return;
+    if (this.kicked.has(env.id)) {
+      // Tell them again: they missed it, or came back with the same code.
+      const now = Date.now();
+      if (now - (this.lastHello.get(env.id) ?? 0) < HELLO_COOLDOWN_MS) return;
+      this.lastHello.set(env.id, now);
+      void this.broadcast({ t: 'kick', id: env.id });
+      return;
+    }
     const player = this.players.get(env.id);
     if (!player) return;
     const receivedAt = Date.now();
@@ -918,35 +990,35 @@ export class BuzzerHost extends Store<HostSnapshot> {
       this.counts = this.counts.map((c, i) => (i === msg.choice ? c + 1 : c));
       void this.broadcast({ t: 'ack', id: msg.id, q: this.qIndex, choice: msg.choice });
       this.emit();
-      const online = [...this.players.values()].filter((p) => p.online);
-      if (online.length > 0 && online.every((p) => this.answers.has(p.id))) {
-        this.clearTimer();
-        this.timer = setTimeout(() => this.finishQuestion(), 700);
-      }
+      this.closeIfAllAnswered();
+    }
+  }
+
+  /** The message that puts one player (or everyone) in the current state. */
+  private stateMsg(to?: string): HostMsg {
+    switch (this.phase) {
+      case 'lobby':
+        return { t: 'lobby', title: this.title, to };
+      case 'countdown':
+        return { t: 'starting', total: this.questions.length, to };
+      case 'question':
+        return this.questionMsg(
+          Math.max(0, this.endsAt - Date.now()),
+          to,
+          to ? this.answers.get(to)?.choice : undefined,
+        );
+      case 'reveal':
+      case 'leaderboard':
+        return this.revealMsg(to);
+      case 'final':
+        return this.finalMsg(to);
     }
   }
 
   private sendSync(id: string) {
-    switch (this.phase) {
-      case 'lobby':
-        void this.broadcast({ t: 'lobby', title: this.title, to: id });
-        break;
-      case 'countdown':
-        void this.broadcast({ t: 'starting', total: this.questions.length, to: id });
-        break;
-      case 'question': {
-        const remaining = Math.max(0, this.endsAt - Date.now());
-        void this.broadcast(this.questionMsg(remaining, id, this.answers.get(id)?.choice));
-        break;
-      }
-      case 'reveal':
-      case 'leaderboard':
-        void this.broadcast(this.revealMsg(id));
-        break;
-      case 'final':
-        void this.broadcast(this.finalMsg(id));
-        break;
-    }
+    const player = this.players.get(id);
+    if (!player) return;
+    void this.broadcast({ ...this.stateMsg(id), me: { name: player.name, score: player.score } });
   }
 
   private onPresence(state: Map<string, PresenceMeta>) {
@@ -1045,6 +1117,9 @@ export class BuzzerHost extends Store<HostSnapshot> {
       durationMs: this.durationMs,
       counts: this.counts,
       results: this.results,
+      openedAt: this.openedAt,
+      endsAt: this.endsAt,
+      answers: [...this.answers],
     };
     try {
       sessionStorage.setItem(this.storageKey, JSON.stringify(persisted));
@@ -1081,6 +1156,8 @@ export interface PlayerQuestion {
 }
 
 export interface PlayerSnapshot {
+  /** Name on the big screen; the host adds a number when two players match. */
+  name: string;
   status: ConnStatus;
   view: PlayerView;
   hostOnline: boolean;
@@ -1107,6 +1184,9 @@ export class BuzzerPlayer extends Store<PlayerSnapshot> {
   private gen = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private helloTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Said hello and nothing has come back from the host yet. */
+  private awaitingSync = false;
+  private inbox: Promise<void> = Promise.resolve();
   private retries = 0;
   private hostPkKey: string;
   readonly id: string;
@@ -1130,6 +1210,7 @@ export class BuzzerPlayer extends Store<PlayerSnapshot> {
       }
     }
     super({
+      name,
       status: 'connecting',
       view: 'connecting',
       hostOnline: false,
@@ -1162,14 +1243,18 @@ export class BuzzerPlayer extends Store<PlayerSnapshot> {
     const gen = ++this.gen;
     this.disposed = false;
     this.hostPresent = false;
-    this.signer = await loadOrCreateSigner(`sf_live_player_${this.code}_key`);
+    const signer = await getSigner(`sf_live_player_${this.code}_key`);
     if (gen !== this.gen || this.disposed) return;
+    this.signer = signer;
     this.channel?.close();
     this.channel = new LiveChannel({
       code: this.code,
       presenceKey: this.id,
       meta: { role: 'player', id: this.id, name: this.name, pk: this.signer.pk },
-      onEnvelope: (env) => void this.onEnvelope(env),
+      // Checking signatures is async: take messages one at a time, in order.
+      onEnvelope: (env) => {
+        this.inbox = this.inbox.then(() => this.onEnvelope(env)).catch(() => {});
+      },
       onPresence: (state) => this.onPresence(state),
       onStatus: (status) => {
         this.update({ status });
@@ -1188,6 +1273,11 @@ export class BuzzerPlayer extends Store<PlayerSnapshot> {
     this.channel = null;
   }
 
+  /** Ask for the current state, e.g. after the phone was locked. */
+  resync() {
+    if (!this.disposed && this.hostPresent) void this.hello();
+  }
+
   answer(choice: number) {
     const s = this.snapshot;
     if (s.view !== 'question' || !s.question || s.choice !== null) return;
@@ -1202,6 +1292,7 @@ export class BuzzerPlayer extends Store<PlayerSnapshot> {
     const s = this.snapshot;
     if (s.view !== 'question' || !s.question || s.choice === null || s.acked) return;
     await this.send({ t: 'answer', id: this.id, q: s.question.q, choice: s.choice });
+    if (this.disposed) return;
     this.clearRetry();
     if (this.retries < 3) {
       this.retries += 1;
@@ -1210,12 +1301,14 @@ export class BuzzerPlayer extends Store<PlayerSnapshot> {
   }
 
   private async hello() {
+    this.awaitingSync = true;
     await this.send({ t: 'hello', id: this.id });
+    if (this.disposed) return;
     // Keep knocking until the host answers (it may not have seen our presence yet).
     if (this.helloTimer) clearTimeout(this.helloTimer);
     this.helloTimer = setTimeout(() => {
       this.helloTimer = null;
-      if (!this.disposed && this.hostPresent && this.snapshot.view === 'connecting') void this.hello();
+      if (!this.disposed && this.hostPresent && this.awaitingSync) void this.hello();
     }, 2000);
   }
 
@@ -1255,10 +1348,18 @@ export class BuzzerPlayer extends Store<PlayerSnapshot> {
     const msg = parseBody<HostMsg>(env.b, MAX_HOST_MSG);
     if (!msg || typeof msg.t !== 'string') return;
     if ('to' in msg && msg.to !== undefined && msg.to !== this.id) return;
+    // Acks and kicks for other players say nothing about where the game is.
+    if (msg.t !== 'ack' && msg.t !== 'kick') this.awaitingSync = false;
     this.handle(msg);
   }
 
   private handle(msg: HostMsg) {
+    if (msg.me && typeof msg.me === 'object') {
+      this.update({
+        name: sanitizeNickname(msg.me.name) || this.name,
+        score: Number(msg.me.score) || 0,
+      });
+    }
     const s = this.snapshot;
     switch (msg.t) {
       case 'lobby':
@@ -1276,6 +1377,8 @@ export class BuzzerPlayer extends Store<PlayerSnapshot> {
         const durationMs = Math.min(120_000, Math.max(1000, Number(msg.durationMs) || 20_000));
         const same = s.question?.q === msg.q && s.view === 'question';
         const mine = isInt(msg.mine) ? msg.mine : null;
+        // A resync sent to everyone can't say who answered, so keep what we know.
+        const acked = mine !== null || (same && msg.to === undefined && s.acked);
         const tf = msg.tf && typeof msg.tf.term === 'string' && typeof msg.tf.def === 'string' ? { term: msg.tf.term, def: msg.tf.def } : undefined;
         this.clearRetry();
         this.update({
@@ -1291,9 +1394,14 @@ export class BuzzerPlayer extends Store<PlayerSnapshot> {
             deadline: performance.now() + ms,
           },
           choice: mine ?? (same ? s.choice : null),
-          acked: mine !== null,
+          acked,
           reveal: null,
         });
+        // The host doesn't have the answer we picked (it was lost): send it again.
+        if (!acked && same && s.choice !== null) {
+          this.retries = 0;
+          void this.sendAnswer();
+        }
         break;
       }
       case 'ack':
@@ -1315,6 +1423,8 @@ export class BuzzerPlayer extends Store<PlayerSnapshot> {
               streak: Number(raw.streak) || 0,
             }
           : null;
+        // Already showing this result (a resync): don't replay it.
+        if (s.view === 'reveal' && s.reveal?.q === msg.q && (s.reveal.result || !result)) return;
         this.clearRetry();
         this.update({
           view: 'reveal',

@@ -11,7 +11,6 @@ import { SoundToggle } from '@/components/SoundToggle';
 import { ChoicePills, Countdown, PlayButton, SetupSection } from '@/components/games/GameKit';
 import { TILE_COLORS, celebrate } from '@/components/games/gameLogic';
 import { playSound } from '@/lib/gameSounds';
-import { hasContent } from '@/lib/utils';
 import {
   BuzzerHost,
   MAX_PLAYERS,
@@ -20,6 +19,7 @@ import {
   buildLiveQuestions,
   initialOf,
   isLiveAvailable,
+  isPlayableCard,
   ordinal,
   type HostPlayer,
   type HostSnapshot,
@@ -243,11 +243,12 @@ function HostRoom({ set }: { set: StudySet }) {
     return () => engine.dispose();
   }, [engine]);
 
-  const usableCount = useMemo(() => set.cards.filter(hasContent).length, [set.cards]);
+  const usableCount = useMemo(() => set.cards.filter(isPlayableCard).length, [set.cards]);
 
   const inGame = snap.phase !== 'lobby' && snap.phase !== 'final';
 
   const endGame = async () => {
+    if (closing) return;
     setClosing(true);
     await engine.closeRoom();
     navigate(`/sets/${set.id}`);
@@ -401,7 +402,7 @@ function Lobby({
 }) {
   const reduce = useReducedMotion();
   const [origin] = useState(() => window.location.origin);
-  const [count, setCount] = useState(() => Math.min(10, Math.max(5, usableCount)));
+  const [count, setCount] = useState(usableCount >= 10 ? 10 : 5);
   const [seconds, setSeconds] = useState<number>(20);
   const [types, setTypes] = useState<QuestionType[]>(['multiple-choice', 'true-false']);
   const [direction, setDirection] = useState<AnswerDirection>('term-to-def');
@@ -416,7 +417,7 @@ function Lobby({
     if (online.length === 0) return;
     const questions = buildLiveQuestions(set.cards, count, types, direction);
     if (questions.length === 0) {
-      setError('This set needs at least two cards with content to make questions.');
+      setError('This set needs at least two cards with both a term and a definition.');
       return;
     }
     setError(null);
@@ -540,7 +541,7 @@ function Lobby({
         </SetupSection>
         {usableCount < 2 && (
           <p className="text-sm" style={{ color: 'var(--color-danger)' }}>
-            This set needs at least two cards to play.
+            This set needs at least two cards with both a term and a definition.
           </p>
         )}
         {error && (
@@ -702,6 +703,8 @@ function HostTiles({
 function QuestionStage({ snap, question, engine }: { snap: HostSnapshot; question: LiveQuestion; engine: BuzzerHost }) {
   const online = snap.players.filter((p) => p.online);
   const answered = new Set(snap.answered);
+  // Someone who answered and then dropped off still counts.
+  const inRound = snap.players.filter((p) => p.online || answered.has(p.id)).length;
   return (
     <section className="bz-stage rounded-3xl p-5 sm:p-8" aria-label={`Question ${snap.qIndex + 1} of ${snap.total}`}>
       <StageBeams />
@@ -726,7 +729,7 @@ function QuestionStage({ snap, question, engine }: { snap: HostSnapshot; questio
         <HostTiles question={question} />
         <div className="mt-6 flex items-center gap-3 flex-wrap" aria-live="polite">
           <span className="text-lg font-extrabold tabular-nums" style={{ fontFamily: 'var(--font-display)', color: STAGE.text }}>
-            {snap.answeredCount} of {online.length} answered
+            {snap.answeredCount} of {inRound} answered
           </span>
           <div className="flex flex-wrap gap-1" aria-hidden>
             {online.map((p) => (
@@ -927,6 +930,7 @@ function FinalStage({ snap, engine, onClose }: { snap: HostSnapshot; engine: Buz
   const reduce = useReducedMotion();
   const ranked = sortByRank(snap.players, 'rank');
   const podium = ranked.slice(0, 3);
+  const tied = ranked.filter((p) => p.rank === 1).length > 1;
 
   useEffect(() => {
     playSound('win');
@@ -952,7 +956,7 @@ function FinalStage({ snap, engine, onClose }: { snap: HostSnapshot; engine: Buz
         <StageBeams />
         <div className="relative">
           <h2 className="text-center text-3xl sm:text-4xl font-extrabold mb-6" style={{ fontFamily: 'var(--font-display)', color: STAGE.text }}>
-            {podium[0] ? `${podium[0].name} wins!` : 'Game over'}
+            {tied ? "It's a tie!" : podium[0] ? `${podium[0].name} wins!` : 'Game over'}
           </h2>
           <ol className="list-none p-0 m-0 flex items-end justify-center gap-2 sm:gap-4" style={{ minHeight: '18.125rem' }}>
             {steps.map(({ place, p, h, color, edge, delay }) => (

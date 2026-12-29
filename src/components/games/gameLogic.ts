@@ -30,6 +30,28 @@ export function formatMultiplier(m: number): string {
   return `×${Number.isInteger(m) ? m : m.toFixed(1)}`;
 }
 
+// ---------- Keyboard helpers ----------
+
+/** Lower-case key name. Layouts whose number or letter keys type something else
+ *  (Arabic ١ and ف) fall back to the physical key, so shortcuts still work. */
+export function gameKey(e: KeyboardEvent): string {
+  if (e.key.length !== 1 || /[a-z0-9]/i.test(e.key)) return e.key.toLowerCase();
+  return e.code.replace(/^(Key|Digit|Numpad)/, '').toLowerCase();
+}
+
+/** Whether the key press belongs to a text field or an open dialog, not the game. */
+export function isTypingTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    target.closest('input:not(:disabled), textarea:not(:disabled), [contenteditable="true"], [role="dialog"], [cmdk-root]') !== null
+  );
+}
+
+/** Like isTypingTarget, plus buttons and links reached with Tab: Enter there must press them. */
+export function ownsEnterKey(target: EventTarget | null): boolean {
+  return isTypingTarget(target) || (target instanceof Element && target.closest('button:focus-visible, a:focus-visible') !== null);
+}
+
 // ---------- Hooks ----------
 
 /** Floating "+150" popups: returns the list, a push helper and the done handler. */
@@ -58,7 +80,9 @@ export function useEscToQuit(enabled: boolean, confirm: boolean, onExit: () => v
   useEffect(() => {
     if (!enabled) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || e.repeat || e.isComposing) return;
+      // Escape inside the search palette or a dialog only closes that.
+      if (e.target instanceof Element && e.target.closest('[role="dialog"], [cmdk-root]')) return;
       if (confirm && !armed) {
         setArmed(true);
         if (timer.current) clearTimeout(timer.current);
@@ -85,17 +109,18 @@ export function useAnswerKeys(
   useEffect(() => {
     if (!enabled || !question) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      // A held key must not answer the next question too.
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
       if (question.type === 'multiple-choice' && question.options) {
-        const n = parseInt(e.key, 10);
+        const n = parseInt(gameKey(e), 10);
         if (n >= 1 && n <= question.options.length) {
           e.preventDefault();
           onOption(question.options[n - 1]);
         }
       } else if (question.type === 'true-false') {
-        const k = e.key.toLowerCase();
+        const k = gameKey(e);
         if (k === 't' || k === '1') {
           e.preventDefault();
           onTrueFalse(true);

@@ -1,33 +1,55 @@
 import { create } from 'zustand';
-import type { StudySet, Folder } from '@/types';
+import type { Folder, StudySet } from '@/types';
 import {
-  prepareSetForAutoSync,
-  upsertSetContent,
-  upsertFolderContents,
+  addRecovery,
+  changeSet,
+  db,
+  getMeta,
+  itemKey,
+  pruneRecovery,
+  removeLocal,
+  type SyncKind,
+} from '@/db';
+import {
+  assertSession,
+  CloudSyncError,
+  deleteCloudRow,
+  fetchCloudFolders,
+  fetchCloudSets,
+  fetchSetManifest,
+  getSyncErrorMessage,
+  prepareSetForCloudSync,
+  writeCloudFolder,
+  writeCloudSet,
 } from '@/lib/cloudSync';
+import { emitLocalChange } from '@/lib/localChanges';
+import { contentOf, planCleanup, reconcileSet } from '@/lib/setMerge';
 import { isSupabaseConfigured } from '@/lib/supabase';
+import { generateId } from '@/lib/utils';
+import { useAuthStore } from '@/stores/useAuthStore';
 
 // ============================================================
-// Cloud-first sync engine.
+// Keeps IndexedDB and Supabase in step.
 //
-// When a user is signed in, every set/folder write is pushed to
-// Supabase (coalesced per item, serialized per item so pushes can
-// never land out of order, retried with backoff, flushed on
-// reconnect). IndexedDB remains the offline cache and the
-// pull-merge in cloudSync reconciles anything a failed push
-// leaves behind on the next app load.
+// IndexedDB is always written first and is the only source for uploads: the
+// queue holds item keys, not copies, so what is sent is what is stored right
+// now. An item needs uploading whenever its `updatedAt` differs from the
+// cloud version recorded in `syncMeta`, so nothing is forgotten if the tab
+// closes. Work on one item runs strictly one step at a time.
 // ============================================================
 
 export type SyncState = 'idle' | 'syncing' | 'error' | 'offline';
 
 interface SyncStatusStore {
   state: SyncState;
-  /** Items queued or uploading (queued ones may wait up to 30s to coalesce). */
+  /** Items waiting or uploading (waiting ones may sit up to 30s to coalesce). */
   pending: number;
-  /** Items whose push is awaiting the network right now. */
+  /** Items being sent right now. */
   uploading: number;
   lastSyncedAt: number | null;
   lastError: string | null;
+  /** Message per item key (`set:<id>`) that is failing. */
+  itemErrors: Record<string, string>;
 }
 
 export const useSyncStatusStore = create<SyncStatusStore>(() => ({
@@ -36,228 +58,616 @@ export const useSyncStatusStore = create<SyncStatusStore>(() => ({
   uploading: 0,
   lastSyncedAt: null,
   lastError: null,
+  itemErrors: {},
 }));
 
-function reportStatus(partial: Partial<SyncStatusStore>): void {
-  useSyncStatusStore.setState(partial);
-}
-
-type QueueItem =
-  | { kind: 'set'; payload: StudySet; userId: string }
-  | { kind: 'folder'; payload: Folder; userId: string };
-
-/** Latest write wins per item id — rapid edits coalesce into one push. */
-const queue = new Map<string, QueueItem>();
-const timers = new Map<string, { handle: ReturnType<typeof setTimeout>; due: number }>();
-const retryCounts = new Map<string, number>();
-/** Keys with a push currently awaiting the network — used to serialize
- *  per-item pushes so an older payload can never land after a newer one. */
-const inFlight = new Set<string>();
-/** Keys whose retries were exhausted; they stay in `queue` so a manual
- *  flush (or the next edit) can retry them instead of dropping the write. */
-const exhausted = new Set<string>();
-
 const COALESCE_MS = 2000;
-/** Study-progress writes (spaced-repetition stats after every answer) upsert
- *  the whole set row, so they coalesce much longer: a study session costs one
- *  push per ~30s instead of one per answer. Pending pushes still flush when
- *  the tab is hidden, and the pull-merge uploads anything left behind. */
+/** Study progress rewrites the whole set row after every answer, so it waits
+ *  much longer: about one upload per 30s of studying instead of one each. */
 const BACKGROUND_COALESCE_MS = 30_000;
-const MAX_RETRIES = 4;
+const MAX_BACKOFF_MS = 60_000;
+/** Failures before the header shows a problem instead of "uploading". */
+const QUIET_FAILURES = 3;
 
-function recomputeStatus(): void {
-  const { lastError } = useSyncStatusStore.getState();
-  const active = queue.size > 0 || inFlight.size > 0;
-  reportStatus({
-    pending: queue.size + inFlight.size,
-    uploading: inFlight.size,
-    state: exhausted.size > 0 ? 'error' : active ? 'syncing' : lastError ? 'error' : 'idle',
+const timers = new Map<string, { handle: ReturnType<typeof setTimeout>; due: number }>();
+const failures = new Map<string, number>();
+const errors = new Map<string, string>();
+/** Tail of the work chain per item. */
+const chains = new Map<string, Promise<unknown>>();
+/** Items whose turn came while offline. */
+const waitingForNetwork = new Set<string>();
+let uploading = 0;
+
+const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+const currentUserId = () => useAuthStore.getState().user?.id ?? null;
+
+function reportStatus(extra: Partial<SyncStatusStore> = {}): void {
+  const pending = timers.size + waitingForNetwork.size + uploading;
+  const lastError = [...errors.values()].at(-1) ?? null;
+  useSyncStatusStore.setState({
+    pending,
+    uploading,
+    lastError,
+    itemErrors: Object.fromEntries(errors),
+    state:
+      isOffline() ? 'offline' : lastError ? 'error' : pending > 0 ? 'syncing' : 'idle',
+    ...extra,
   });
 }
 
-/** After a sync migrates card images to storage URLs, persist the slimmer
- *  copy locally so IndexedDB matches the cloud (only if the set was not
- *  edited again while the sync was in flight). */
-async function persistPreparedSet(original: StudySet, prepared: StudySet): Promise<void> {
-  if (prepared === original) return;
-  const { getSet, saveSet } = await import('@/db');
-  const current = await getSet(original.id);
-  if (!current || current.updatedAt !== original.updatedAt) return;
-  await saveSet(prepared);
+// ------------------------------------------------------------
+// Scheduling
+// ------------------------------------------------------------
 
-  const { useSetStore } = await import('@/stores/useSetStore');
-  useSetStore.setState((s) => ({
-    sets: s.sets.map((x) =>
-      x.id === prepared.id && x.updatedAt === original.updatedAt ? prepared : x,
-    ),
-  }));
-}
-
-/** Folder rows must reach Postgres parent-first (parent_folder_id FK), so a
- *  folder push includes any local ancestors in the same ordered upsert. */
-async function collectFolderChain(folder: Folder, userId: string): Promise<Folder[]> {
-  const { useFolderStore } = await import('@/stores/useFolderStore');
-  const all = useFolderStore.getState().folders;
-  const chain: Folder[] = [];
-  const seen = new Set<string>([folder.id]);
-  let parentId = folder.parentFolderId;
-  while (parentId && !seen.has(parentId)) {
-    const parent = all.find((f) => f.id === parentId);
-    if (!parent) break;
-    seen.add(parent.id);
-    chain.unshift({ ...parent, userId });
-    parentId = parent.parentFolderId;
-  }
-  chain.push({ ...folder, userId });
-  return chain;
-}
-
-async function pushItem(item: QueueItem): Promise<void> {
-  if (item.kind === 'set') {
-    const withOwner = { ...item.payload, userId: item.userId };
-    // Preparation failures (image upload, oversized media) abort the push —
-    // the retry loop re-runs preparation rather than uploading raw base64.
-    const prepared = await prepareSetForAutoSync(withOwner);
-    await upsertSetContent(prepared);
-    await persistPreparedSet(withOwner, prepared);
-  } else {
-    await upsertFolderContents(await collectFolderChain(item.payload, item.userId));
-  }
-}
-
-async function processKey(key: string): Promise<void> {
-  // Serialize per item: if a push for this key is already awaiting the
-  // network, run again after it finishes instead of racing it.
-  if (inFlight.has(key)) {
-    scheduleKey(key, COALESCE_MS);
-    return;
-  }
-
-  const item = queue.get(key);
-  if (!item) return;
-
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    reportStatus({ state: 'offline' });
-    return; // flushed by the 'online' listener
-  }
-
-  queue.delete(key);
-  exhausted.delete(key);
-  inFlight.add(key);
-  recomputeStatus();
-
-  try {
-    await pushItem(item);
-    retryCounts.delete(key);
-    reportStatus({ lastSyncedAt: Date.now(), lastError: null });
-  } catch (error) {
-    const attempt = (retryCounts.get(key) ?? 0) + 1;
-    // Requeue unless a newer write already replaced this item.
-    if (!queue.has(key)) queue.set(key, item);
-
-    if (attempt <= MAX_RETRIES) {
-      retryCounts.set(key, attempt);
-      const delay = Math.min(30_000, 1000 * 2 ** attempt);
-      scheduleKey(key, delay);
-    } else {
-      // Keep the item so "click to retry" (flushSyncQueue) and later edits
-      // can still push it — never silently drop a write.
-      retryCounts.delete(key);
-      exhausted.add(key);
-      reportStatus({
-        lastError: error instanceof Error ? error.message : 'Sync failed',
-      });
-    }
-  } finally {
-    inFlight.delete(key);
-    recomputeStatus();
-  }
-}
-
-/** Schedule a push for `key`. With `keepEarlier`, an already-scheduled push
- *  that is due sooner is left alone — so a slow background write can never
- *  postpone a pending edit, and a burst of writes pushes within a bounded
- *  time instead of being debounced indefinitely. */
-function scheduleKey(key: string, delay: number, keepEarlier = false): void {
+/** An upload already due sooner is left alone, so a slow background write
+ *  never delays an edit and steady typing still uploads regularly. */
+function schedule(key: string, delay: number): void {
   const due = Date.now() + delay;
   const existing = timers.get(key);
   if (existing) {
-    if (keepEarlier && existing.due <= due) return;
+    if (existing.due <= due) return;
     clearTimeout(existing.handle);
   }
-  timers.set(key, {
-    due,
-    handle: setTimeout(() => {
-      timers.delete(key);
-      void processKey(key);
-    }, delay),
-  });
-}
-
-function enqueue(item: QueueItem, delay: number): void {
-  if (!isSupabaseConfigured()) return;
-  const key = `${item.kind}:${item.payload.id}`;
-  queue.set(key, item);
-  retryCounts.delete(key); // fresh content resets the backoff
-  exhausted.delete(key);
-  recomputeStatus();
-  scheduleKey(key, delay, true);
+  const handle = setTimeout(() => {
+    timers.delete(key);
+    if (isOffline()) {
+      waitingForNetwork.add(key);
+      reportStatus();
+      return; // sent by the 'online' listener
+    }
+    void runKey(key).catch(() => {});
+  }, delay);
+  timers.set(key, { due, handle });
 }
 
 export interface QueueOptions {
-  /** Coalesce for BACKGROUND_COALESCE_MS instead of COALESCE_MS. */
+  /** Study progress: coalesce for 30s instead of 2s. */
   background?: boolean;
 }
 
-export function queueSetSync(set: StudySet, userId: string, options?: QueueOptions): void {
-  enqueue(
-    { kind: 'set', payload: set, userId },
-    options?.background ? BACKGROUND_COALESCE_MS : COALESCE_MS,
-  );
+export function queueSync(kind: SyncKind, id: string, options?: QueueOptions): void {
+  if (!isSupabaseConfigured() || !currentUserId()) return;
+  const key = itemKey(kind, id);
+  if (!options?.background) failures.delete(key);
+  schedule(key, options?.background ? BACKGROUND_COALESCE_MS : COALESCE_MS);
+  reportStatus();
 }
 
-export function queueFolderSync(folder: Folder, userId: string): void {
-  enqueue({ kind: 'folder', payload: folder, userId }, COALESCE_MS);
-}
-
-/** Drop any queued (not yet in-flight) push for a deleted item so the
- *  pending upsert cannot re-create the row the delete just removed. */
-export function cancelSync(kind: 'set' | 'folder', id: string): void {
-  const key = `${kind}:${id}`;
-  queue.delete(key);
-  exhausted.delete(key);
-  retryCounts.delete(key);
+/** Upload one item now and wait for it. Throws if it could not be saved.
+ *  Returns the item's id, which differs when `claim` had to give the set a
+ *  new one (see claimForeignSet). */
+export async function syncNow(kind: SyncKind, id: string, claim = false): Promise<string> {
+  const key = itemKey(kind, id);
   const timer = timers.get(key);
   if (timer) {
     clearTimeout(timer.handle);
     timers.delete(key);
   }
-  recomputeStatus();
+  return runKey(key, claim);
 }
 
-/** Push everything still queued now — including retry-exhausted items
- *  (used by the header indicator's click-to-retry and the reconnect flush). */
-export function flushSyncQueue(): void {
-  reportStatus({ lastError: null });
-  for (const key of [...queue.keys()]) {
-    retryCounts.delete(key);
-    scheduleKey(key, 0);
+/** One step at a time per item, across tabs too where the browser can. */
+function serialize<T>(key: string, work: () => Promise<T>): Promise<T> {
+  const run = () =>
+    typeof navigator !== 'undefined' && navigator.locks
+      ? (navigator.locks.request(`sf-sync:${key}`, work) as Promise<T>)
+      : work();
+  const previous = chains.get(key) ?? Promise.resolve();
+  const next = previous.then(run, run);
+  const settled = next.catch(() => {});
+  chains.set(key, settled);
+  void settled.then(() => {
+    if (chains.get(key) === settled) chains.delete(key);
+  });
+  return next;
+}
+
+async function runKey(key: string, claim = false): Promise<string> {
+  const [kind, id] = [key.slice(0, key.indexOf(':')) as SyncKind, key.slice(key.indexOf(':') + 1)];
+  const userId = currentUserId();
+  if (!userId) {
+    reportStatus();
+    throw new CloudSyncError('auth', 'Sign in to save online.');
   }
-  recomputeStatus();
+
+  uploading += 1;
+  reportStatus();
+  try {
+    const finalId = await serialize(key, async () => {
+      await assertSession(userId);
+      const pendingDelete = await db.pendingDeletes.get(key);
+      if (pendingDelete) {
+        if (pendingDelete.userId === userId) {
+          await deleteCloudRow(kind, id);
+          await db.pendingDeletes.delete(key);
+        }
+        return id;
+      }
+      return kind === 'set' ? pushSet(id, userId, claim) : pushFolder(id, userId);
+    });
+    failures.delete(key);
+    errors.delete(key);
+    uploading -= 1;
+    reportStatus({ lastSyncedAt: Date.now() });
+    return finalId;
+  } catch (error) {
+    uploading -= 1;
+    const attempt = (failures.get(key) ?? 0) + 1;
+    failures.set(key, attempt);
+    const code = error instanceof CloudSyncError ? error.code : 'unknown';
+    // Retrying cannot fix these; the next edit, sign-in or click tries again.
+    const permanent = ['payload_too_large', 'validation', 'permission', 'auth'].includes(code);
+    if (permanent || attempt > QUIET_FAILURES) {
+      const title =
+        kind === 'set' ? (await db.sets.get(id))?.title : (await db.folders.get(id))?.name;
+      errors.set(key, getSyncErrorMessage(error, title));
+    }
+    if (!permanent) schedule(key, Math.min(MAX_BACKOFF_MS, 1000 * 2 ** attempt));
+    reportStatus();
+    throw error;
+  }
+}
+
+/** Send everything waiting, and retry whatever failed. */
+export function flushSyncQueue(): void {
+  const keys = new Set([...timers.keys(), ...waitingForNetwork, ...errors.keys()]);
+  waitingForNetwork.clear();
+  for (const key of keys) {
+    failures.delete(key);
+    schedule(key, 0);
+  }
+  reportStatus();
+}
+
+/** Wait for queued uploads before signing out. Gives up quietly after
+ *  `timeoutMs`: unsent edits stay on the device and go up at next sign-in. */
+export async function drainSyncQueue(timeoutMs = 5000): Promise<void> {
+  if (isOffline()) return;
+  const work = [...timers.keys()].map((key) => {
+    const at = key.indexOf(':');
+    return syncNow(key.slice(0, at) as SyncKind, key.slice(at + 1)).catch(() => {});
+  });
+  await Promise.race([
+    Promise.all([...work, ...chains.values()]),
+    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
+/** Forget timers and errors, e.g. when the account changes. */
+export function resetSyncQueue(): void {
+  for (const { handle } of timers.values()) clearTimeout(handle);
+  timers.clear();
+  waitingForNetwork.clear();
+  failures.clear();
+  errors.clear();
+  reportStatus();
+}
+
+// ------------------------------------------------------------
+// Sets: upload
+// ------------------------------------------------------------
+
+const MAX_CONFLICT_ROUNDS = 4;
+
+async function pushSet(id: string, userId: string, claim: boolean): Promise<string> {
+  for (let round = 0; round < MAX_CONFLICT_ROUNDS; round += 1) {
+    const set = await db.sets.get(id);
+    if (!set) return id;
+    if (set.userId && set.userId !== userId) return id;
+
+    const meta = await getMeta('set', id);
+    if (meta.foreign) {
+      if (!claim && !meta.contentDirty) return id;
+      return claimForeignSet(set, userId);
+    }
+    if (meta.base === set.updatedAt) return id;
+
+    const prepared = await prepareSetForCloudSync({ ...set, userId });
+    if (prepared.cards !== set.cards) {
+      // Keep the uploaded image addresses now, so a retry sends the same row.
+      await db.transaction('rw', db.sets, async () => {
+        const current = await db.sets.get(id);
+        if (current?.updatedAt === set.updatedAt) {
+          await db.sets.put({ ...current, cards: prepared.cards });
+        }
+      });
+    }
+    const result = await writeCloudSet(prepared, meta.base);
+
+    if (result.status === 'ok') {
+      const again = await commitSetUpload(set, prepared, userId);
+      if (!again) return id;
+      continue;
+    }
+    if (result.status === 'conflict') {
+      await applyCloudSet(result.cloud);
+      continue;
+    }
+    if (result.status === 'missing') {
+      if (!meta.contentDirty) {
+        // Deleted on another device, and only studied here since.
+        await removeLocal('set', id, { reason: 'deleted-elsewhere' });
+        emitLocalChange({ kind: 'set', id, value: null });
+        return id;
+      }
+      await db.syncMeta.put({ ...meta, base: null, snapshot: undefined });
+      continue;
+    }
+
+    // Another account owns this id. Leave the set on the device untouched
+    // until the user edits or shares it, then make it theirs.
+    await db.syncMeta.put({ ...meta, foreign: true });
+  }
+  // Still changing under us; the retry timer carries on from here.
+  throw new CloudSyncError('network', 'The set kept changing while it was being saved.');
+}
+
+/** Record a finished upload. True when the set was edited meanwhile and has
+ *  to go up again. */
+async function commitSetUpload(
+  sent: StudySet,
+  prepared: StudySet,
+  userId: string,
+): Promise<boolean> {
+  const outcome = await db.transaction('rw', db.sets, db.syncMeta, async () => {
+    const current = await db.sets.get(sent.id);
+    // Deleted while uploading: the pending delete runs next.
+    if (!current) return null;
+    const unchanged = current.updatedAt === sent.updatedAt;
+    // `prepared` has inline images replaced by their Storage address.
+    const next: StudySet = unchanged
+      ? { ...prepared, userId, shareToken: current.shareToken }
+      : { ...current, userId };
+    await db.sets.put(next);
+    await db.syncMeta.put({
+      key: itemKey('set', sent.id),
+      base: sent.updatedAt,
+      contentDirty: !unchanged,
+      snapshot: unchanged ? undefined : contentOf(sent),
+    });
+    return { next, unchanged };
+  });
+  if (!outcome) return false;
+  emitLocalChange({ kind: 'set', id: sent.id, value: outcome.next });
+  return !outcome.unchanged;
+}
+
+/** Give a set whose id belongs to another account a new id in this one. Same
+ *  title, same cards, and the old local entry is replaced, so the user sees
+ *  one set before and after. */
+async function claimForeignSet(set: StudySet, userId: string): Promise<string> {
+  const newId = generateId();
+  const claimed: StudySet = { ...set, id: newId, userId, shareToken: undefined };
+  await db.transaction('rw', db.sets, db.syncMeta, db.redirects, async () => {
+    await db.sets.put(claimed);
+    await db.syncMeta.put({ key: itemKey('set', newId), base: null, contentDirty: true });
+    await db.sets.delete(set.id);
+    await db.syncMeta.delete(itemKey('set', set.id));
+    await db.redirects.put({ oldId: set.id, newId });
+  });
+  emitLocalChange({ kind: 'set', id: newId, value: claimed });
+  emitLocalChange({ kind: 'set', id: set.id, value: null });
+  return pushSet(newId, userId, false);
+}
+
+/** The id a set has now, following claimForeignSet. */
+export async function resolveSetId(id: string): Promise<string> {
+  let current = id;
+  for (let hops = 0; hops < 5; hops += 1) {
+    const redirect = await db.redirects.get(current);
+    if (!redirect) return current;
+    current = redirect.newId;
+  }
+  return current;
+}
+
+// ------------------------------------------------------------
+// Sets: download
+// ------------------------------------------------------------
+
+/** Fold a cloud copy into the local one. True when the result must go up. */
+async function applyCloudSet(cloud: StudySet): Promise<boolean> {
+  const result = await db.transaction(
+    'rw',
+    [db.sets, db.syncMeta, db.recovery, db.pendingDeletes],
+    async () => {
+      const key = itemKey('set', cloud.id);
+      if (await db.pendingDeletes.get(key)) return null;
+      const local = await db.sets.get(cloud.id);
+      const meta = await getMeta('set', cloud.id);
+      const next = reconcileSet(local, meta, cloud);
+      if (next.replaced) await addRecovery(next.replaced, 'conflict');
+      await db.sets.put({ ...next.set, hiddenReason: undefined });
+      await db.syncMeta.put({
+        key,
+        base: cloud.updatedAt,
+        contentDirty: next.contentDirty,
+        snapshot: next.contentDirty ? contentOf(cloud) : undefined,
+      });
+      return next;
+    },
+  );
+  if (!result) return false;
+  emitLocalChange({ kind: 'set', id: cloud.id, value: result.set });
+  return result.dirty;
+}
+
+/** Bring this device up to date with the user's sets. */
+export async function pullSets(userId: string): Promise<void> {
+  await assertSession(userId);
+  await queuePendingDeletes('set', userId);
+
+  // Taken before asking the cloud: a set uploaded while the list is on its
+  // way must not look like one that was deleted elsewhere.
+  const confirmedBefore = new Set(
+    (await db.syncMeta.toArray()).filter((m) => m.base !== null).map((m) => m.key),
+  );
+  const manifest = await fetchSetManifest(userId);
+  await assertSession(userId);
+
+  const deleting = new Set((await db.pendingDeletes.toArray()).map((d) => d.key));
+  const [locals, metas] = await Promise.all([db.sets.toArray(), db.syncMeta.toArray()]);
+  const localById = new Map(locals.map((s) => [s.id, s]));
+  const metaByKey = new Map(metas.map((m) => [m.key, m]));
+
+  const changedInCloud: string[] = [];
+  for (const row of manifest) {
+    const key = itemKey('set', row.id);
+    if (deleting.has(key)) continue;
+    const local = localById.get(row.id);
+    let base = metaByKey.get(key)?.base ?? null;
+    if (local && base === null && local.updatedAt === row.updated_at) {
+      // Saved by an older version of the app and already in step.
+      base = row.updated_at;
+      await db.syncMeta.put({ key, base, contentDirty: false });
+    }
+    if (!local || base !== row.updated_at) {
+      changedInCloud.push(row.id);
+      continue;
+    }
+    const shareToken = row.share_token ?? undefined;
+    if (local.shareToken !== shareToken || local.userId !== userId || local.hiddenReason) {
+      await patchSet(row.id, { shareToken, userId, hiddenReason: undefined });
+    }
+    if (local.updatedAt !== base) schedule(key, 0);
+  }
+
+  // Small batches so the library fills in as it downloads.
+  for (let i = 0; i < changedInCloud.length; i += 25) {
+    for (const cloud of await fetchCloudSets(changedInCloud.slice(i, i + 25))) {
+      if (await applyCloudSet(cloud)) schedule(itemKey('set', cloud.id), 0);
+    }
+  }
+
+  const inCloud = new Set(manifest.map((r) => r.id));
+  const missing = locals.filter(
+    (s) => !inCloud.has(s.id) && (!s.userId || s.userId === userId),
+  );
+  const goneElsewhere = missing.filter((s) => {
+    const meta = metaByKey.get(itemKey('set', s.id));
+    return meta && confirmedBefore.has(meta.key) && !meta.contentDirty && !meta.foreign;
+  });
+  if (goneElsewhere.length > 0) await assertSession(userId, true);
+  const gone = new Set(goneElsewhere.map((s) => s.id));
+
+  for (const set of missing) {
+    const key = itemKey('set', set.id);
+    if (gone.has(set.id)) {
+      await removeLocal('set', set.id, { reason: 'deleted-elsewhere' });
+      emitLocalChange({ kind: 'set', id: set.id, value: null });
+    } else if (set.hiddenReason && set.replacedBySetId) {
+      // Original that the old sharing code replaced with a copy and hid.
+      await removeLocal('set', set.id, { reason: 'duplicate' });
+    } else if (!metaByKey.get(key)?.foreign) {
+      schedule(key, 0);
+    }
+  }
+
+  await cleanUpSharedCopies(userId);
+  await pruneRecovery();
+  reportStatus({ lastSyncedAt: Date.now() });
+}
+
+/** Change local-only bookkeeping without marking the set as edited. */
+export async function patchSet(id: string, patch: Partial<StudySet>): Promise<StudySet | null> {
+  const next = await db.transaction('rw', db.sets, async () => {
+    const current = await db.sets.get(id);
+    if (!current) return null;
+    const patched = { ...current, ...patch };
+    await db.sets.put(patched);
+    return patched;
+  });
+  if (next) emitLocalChange({ kind: 'set', id, value: next });
+  return next;
+}
+
+/** Remove what the old sharing code left behind. Runs after every pull and
+ *  does nothing once the library is clean. */
+async function cleanUpSharedCopies(userId: string): Promise<void> {
+  const foreign = new Set((await db.syncMeta.toArray()).filter((m) => m.foreign).map((m) => m.key));
+  const mine = (await db.sets.toArray()).filter(
+    (s) => s.userId === userId && !s.hiddenReason && !foreign.has(itemKey('set', s.id)),
+  );
+  const plan = planCleanup(mine);
+
+  for (const update of plan.updates) {
+    const before = mine.find((s) => s.id === update.id);
+    const saved = await changeSet(update.id, 'content', (current) => {
+      // Edited since the plan was made: leave it for the next pull.
+      if (!current || current.updatedAt !== before?.updatedAt) return null;
+      return { ...update, updatedAt: Date.now() };
+    });
+    if (saved) emitLocalChange({ kind: 'set', id: saved.id, value: saved });
+    schedule(itemKey('set', update.id), 0);
+  }
+
+  for (const { id, keptId } of plan.removals) {
+    try {
+      // The set that stays must be safely online before its duplicate goes.
+      await syncNow('set', keptId);
+      const kept = await db.sets.get(keptId);
+      if (!kept || (await getMeta('set', keptId)).base !== kept.updatedAt) continue;
+    } catch {
+      continue; // tried again after the next pull
+    }
+    const now = await db.sets.get(id);
+    if (!now || now.updatedAt !== mine.find((s) => s.id === id)?.updatedAt) continue;
+    await removeLocal('set', id, { cloudOwner: userId, reason: 'duplicate' });
+    await db.redirects.put({ oldId: id, newId: keptId });
+    emitLocalChange({ kind: 'set', id, value: null });
+    schedule(itemKey('set', id), 0);
+  }
+}
+
+// ------------------------------------------------------------
+// Folders (small rows: the newest edit wins)
+// ------------------------------------------------------------
+
+async function pushFolder(id: string, userId: string, seen = new Set<string>()): Promise<string> {
+  seen.add(id);
+  for (let round = 0; round < MAX_CONFLICT_ROUNDS; round += 1) {
+    const folder = await db.folders.get(id);
+    if (!folder || (folder.userId && folder.userId !== userId)) return id;
+    const meta = await getMeta('folder', id);
+    if (meta.foreign || meta.base === folder.updatedAt) return id;
+
+    // The parent row has to exist first (foreign key).
+    const parentId = folder.parentFolderId;
+    if (parentId && !seen.has(parentId)) {
+      if ((await getMeta('folder', parentId)).base === null) {
+        await pushFolder(parentId, userId, seen);
+      }
+    }
+    const parentReady = parentId && (await getMeta('folder', parentId)).base !== null;
+    const row: Folder = { ...folder, userId, parentFolderId: parentReady ? parentId : undefined };
+
+    const result = await writeCloudFolder(row, meta.base);
+    if (result.status === 'ok') {
+      const next = await db.transaction('rw', db.folders, db.syncMeta, async () => {
+        const current = await db.folders.get(id);
+        if (!current) return null;
+        const unchanged = current.updatedAt === folder.updatedAt;
+        const saved = unchanged ? { ...row, shareToken: current.shareToken } : { ...current, userId };
+        await db.folders.put(saved);
+        await db.syncMeta.put({
+          key: meta.key,
+          base: folder.updatedAt,
+          contentDirty: !unchanged,
+        });
+        return { saved, unchanged };
+      });
+      if (!next) return id;
+      emitLocalChange({ kind: 'folder', id, value: next.saved });
+      if (next.unchanged) return id;
+    } else if (result.status === 'conflict') {
+      await applyCloudFolder(result.cloud);
+    } else if (result.status === 'missing') {
+      await db.syncMeta.put({ ...meta, base: null });
+    } else {
+      await db.syncMeta.put({ ...meta, foreign: true });
+    }
+  }
+  throw new CloudSyncError('network', 'The folder kept changing while it was being saved.');
+}
+
+/** True when the local copy is newer and must go up. */
+async function applyCloudFolder(cloud: Folder): Promise<boolean> {
+  const result = await db.transaction(
+    'rw',
+    [db.folders, db.syncMeta, db.pendingDeletes],
+    async () => {
+      const key = itemKey('folder', cloud.id);
+      if (await db.pendingDeletes.get(key)) return null;
+      const local = await db.folders.get(cloud.id);
+      const meta = await getMeta('folder', cloud.id);
+      const edited = local && local.updatedAt !== meta.base;
+      const keepLocal = Boolean(edited && local.updatedAt > cloud.updatedAt);
+      const next: Folder = keepLocal
+        ? { ...local!, userId: cloud.userId, shareToken: cloud.shareToken }
+        : cloud;
+      await db.folders.put(next);
+      await db.syncMeta.put({ key, base: cloud.updatedAt, contentDirty: keepLocal });
+      return { next, keepLocal };
+    },
+  );
+  if (!result) return false;
+  emitLocalChange({ kind: 'folder', id: cloud.id, value: result.next });
+  return result.keepLocal;
+}
+
+export async function pullFolders(userId: string): Promise<void> {
+  await assertSession(userId);
+  await queuePendingDeletes('folder', userId);
+  const confirmedBefore = new Set(
+    (await db.syncMeta.toArray()).filter((m) => m.base !== null).map((m) => m.key),
+  );
+  const cloudFolders = await fetchCloudFolders(userId);
+  await assertSession(userId);
+  const inCloud = new Set(cloudFolders.map((f) => f.id));
+
+  for (const cloud of cloudFolders) {
+    const key = itemKey('folder', cloud.id);
+    if (await applyCloudFolder(cloud)) schedule(key, 0);
+  }
+
+  let verified = false;
+  for (const folder of await db.folders.toArray()) {
+    if (inCloud.has(folder.id) || (folder.userId && folder.userId !== userId)) continue;
+    const meta = await getMeta('folder', folder.id);
+    if (meta.foreign) continue;
+    if (confirmedBefore.has(meta.key) && !meta.contentDirty) {
+      if (!verified) {
+        await assertSession(userId, true);
+        verified = true;
+      }
+      await removeLocal('folder', folder.id);
+      emitLocalChange({ kind: 'folder', id: folder.id, value: null });
+    } else {
+      schedule(meta.key, 0);
+    }
+  }
+  reportStatus({ lastSyncedAt: Date.now() });
+}
+
+// ------------------------------------------------------------
+// Deletes, and closing the tab
+// ------------------------------------------------------------
+
+const LEGACY_PENDING_DELETES: Record<SyncKind, string> = {
+  set: 'sf_pending_set_deletes',
+  folder: 'sf_pending_folder_deletes',
+};
+
+/** Deletes that older versions of the app recorded in localStorage. */
+async function adoptLegacyPendingDeletes(kind: SyncKind, userId: string): Promise<void> {
+  try {
+    const raw = localStorage.getItem(LEGACY_PENDING_DELETES[kind]);
+    if (!raw) return;
+    for (const id of JSON.parse(raw) as string[]) {
+      const stillHere = kind === 'set' ? await db.sets.get(id) : await db.folders.get(id);
+      if (!stillHere) await db.pendingDeletes.put({ key: itemKey(kind, id), kind, id, userId });
+    }
+    localStorage.removeItem(LEGACY_PENDING_DELETES[kind]);
+  } catch {
+    // unreadable list: nothing to carry over
+  }
+}
+
+/** Schedule the deletes this user still has outstanding. */
+async function queuePendingDeletes(kind: SyncKind, userId: string): Promise<void> {
+  await adoptLegacyPendingDeletes(kind, userId);
+  for (const item of await db.pendingDeletes.where('userId').equals(userId).toArray()) {
+    if (item.kind === kind) schedule(item.key, 0);
+  }
 }
 
 if (typeof window !== 'undefined') {
-  window.addEventListener('online', () => {
-    flushSyncQueue();
-  });
-  window.addEventListener('offline', () => {
-    reportStatus({ state: 'offline' });
-  });
-  // Push coalesced writes (e.g. study progress) before the tab may be frozen
-  // or closed. Anything that still doesn't land is recovered by the next
-  // pull-merge, since IndexedDB holds the newer copy.
+  window.addEventListener('online', flushSyncQueue);
+  window.addEventListener('offline', () => reportStatus());
+  // Send waiting changes before the tab may be frozen or closed. Whatever
+  // doesn't make it is found again by the next pull.
   const flushPending = () => {
-    if (queue.size > 0) flushSyncQueue();
+    if (timers.size > 0) flushSyncQueue();
   };
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flushPending();

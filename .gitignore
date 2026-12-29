@@ -27,3 +27,9 @@ dist-ssr
 # Local tool artifacts / crash dumps
 .playwright-mcp/
 *.stackdump
+
+# The repo root ignores .env*; keep the template tracked
+!.env.example
+
+# Per-machine agent settings
+.claude/settings.local.json

@@ -6,6 +6,7 @@ import type { ModeProps } from '@/components/modes/registry';
 import type { Card } from '@/types';
 import { cn, isImageOnly, shuffleArray, stripHtml } from '@/lib/utils';
 import {
+  clueGivesAway,
   foldAnswer,
   generateCrossword,
   isRtl,
@@ -90,8 +91,9 @@ function buildEntries(cards: Card[]): CrosswordEntry[] {
     const clueText = stripHtml(card.definition);
     if (!clueText && !isImageOnly(card.definition)) return [];
     // A clue that spells out its own answer gives the game away.
-    if (clueText && foldAnswer(toAnswer(clueText)).includes(foldAnswer(answer)) && answer.length > 3) return [];
-    return [{ id: card.id, answer, lengths: wordLengths(termText), clueText, clueHtml: card.definition }];
+    const lengths = wordLengths(termText);
+    if (clueText && answer.length > 3 && clueGivesAway(clueText, answer, lengths)) return [];
+    return [{ id: card.id, answer, lengths, clueText, clueHtml: card.definition }];
   });
   // Words in different scripts never cross, so build from the bigger group (right-to-left wins a tie).
   const rtl = all.filter((e) => isRtl(e.answer));
@@ -211,6 +213,8 @@ export default function CrosswordMode({ cards, setId, exitUrl }: ModeProps) {
   const exitTo = exitUrl ?? `/sets/${setId}`;
   const exit = useCallback(() => navigate(exitTo), [navigate, exitTo]);
   const entriesPool = useMemo(() => buildEntries(cards), [cards]);
+  // Cards with the same answer fill one spot in the puzzle.
+  const candidates = useMemo(() => new Set(entriesPool.map((e) => foldAnswer(e.answer))).size, [entriesPool]);
 
   const [phase, setPhase] = useState<Phase>('setup');
   const [size, setSize] = useState<Size>('standard');
@@ -251,11 +255,28 @@ export default function CrosswordMode({ cards, setId, exitUrl }: ModeProps) {
   const playing = phase === 'game';
   const escArmed = useEscToQuit(phase !== 'setup', playing, exit);
 
-  // Clock.
+  // Clock. Time with the tab hidden doesn't count.
   useEffect(() => {
     if (!playing) return;
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
+    let hiddenAt = document.hidden ? Date.now() : 0;
+    const id = setInterval(() => {
+      if (!hiddenAt) setNow(Date.now());
+    }, 1000);
+    const onVisibility = () => {
+      if (document.hidden) {
+        hiddenAt = Date.now();
+      } else if (hiddenAt) {
+        const away = Date.now() - hiddenAt;
+        hiddenAt = 0;
+        setStartAt((t) => t + away);
+        setNow(Date.now());
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [playing]);
 
   // Put the caret in the grid once play begins.
@@ -603,7 +624,7 @@ export default function CrosswordMode({ cards, setId, exitUrl }: ModeProps) {
   // ----- Render -----
 
   if (phase === 'setup') {
-    return <SetupScreen candidates={entriesPool.length} onStart={start} onExit={exit} />;
+    return <SetupScreen candidates={candidates} onStart={start} onExit={exit} />;
   }
 
   if (phase === 'empty') {

@@ -1,75 +1,20 @@
 import { create } from 'zustand';
 import type { StudySet } from '@/types';
-import { getAllSets, getSet, saveSet, deleteSet } from '@/db';
-import { deleteSetFromCloud, pullSetsFromCloud } from '@/lib/cloudSync';
-import { queueSetSync, cancelSync, type QueueOptions } from '@/lib/syncEngine';
+import { changeSet, getAllSets, removeLocal } from '@/db';
+import { pullSets, queueSync, type QueueOptions } from '@/lib/syncEngine';
+import { announceChange, emitLocalChange, onLocalChange } from '@/lib/localChanges';
+import { isVisibleToActiveUser, reloadActiveUser } from '@/lib/activeUser';
+import { clearDraft, readDrafts } from '@/lib/drafts';
+import { applyContent, contentOf, mergeContent, type SetContent } from '@/lib/setMerge';
 import { isSupabaseConfigured } from '@/lib/supabase';
 import { useAuthStore } from '@/stores/useAuthStore';
 
-const LEGACY_SHARED_COPY_SUFFIX = ' (Shared copy)';
-
 function isSetVisible(set: StudySet): boolean {
-  return !set.hiddenReason;
+  return !set.hiddenReason && isVisibleToActiveUser(set.userId);
 }
 
 function sortSets(sets: StudySet[]): StudySet[] {
   return [...sets].sort((a, b) => b.updatedAt - a.updatedAt);
-}
-
-function getLegacySharedCopyBaseTitle(title: string): string | null {
-  return title.endsWith(LEGACY_SHARED_COPY_SUFFIX)
-    ? title.slice(0, -LEGACY_SHARED_COPY_SUFFIX.length)
-    : null;
-}
-
-export function backfillLegacyHiddenSets(allSets: StudySet[]): StudySet[] {
-  const copiesByBaseTitle = new Map<string, StudySet[]>();
-
-  for (const set of allSets) {
-    if (set.hiddenReason || !set.shareToken) continue;
-    const baseTitle = getLegacySharedCopyBaseTitle(set.title);
-    if (!baseTitle) continue;
-
-    const matches = copiesByBaseTitle.get(baseTitle) ?? [];
-    matches.push(set);
-    copiesByBaseTitle.set(baseTitle, matches);
-  }
-
-  if (copiesByBaseTitle.size === 0) return allSets;
-
-  return allSets.map((set) => {
-    if (set.hiddenReason || set.shareToken) return set;
-
-    const matchingCopies = copiesByBaseTitle.get(set.title);
-    if (!matchingCopies || matchingCopies.length !== 1) return set;
-
-    const candidateOriginals = allSets.filter((candidate) =>
-      !candidate.hiddenReason
-      && !candidate.shareToken
-      && candidate.title === set.title,
-    );
-
-    if (candidateOriginals.length !== 1 || candidateOriginals[0].id !== set.id) {
-      return set;
-    }
-
-    const replacement = matchingCopies[0];
-    return {
-      ...set,
-      hiddenReason: 'legacy-share-replaced',
-      hiddenAt: set.hiddenAt ?? replacement.updatedAt ?? Date.now(),
-      replacedBySetId: replacement.id,
-    };
-  });
-}
-
-/** Cloud-first: push every write to Supabase immediately when signed in.
- *  The syncEngine coalesces rapid edits, retries with backoff, and flushes
- *  on reconnect; IndexedDB remains the offline cache. */
-function cloudSyncSet(s: StudySet, options?: QueueOptions): void {
-  if (!isSupabaseConfigured()) return;
-  const user = useAuthStore.getState().user;
-  if (user) queueSetSync(s, user.id, options);
 }
 
 /** Resolve the signed-in user, waiting for auth initialization if needed. */
@@ -92,7 +37,7 @@ export async function resolveAuthUser(): Promise<ReturnType<typeof useAuthStore.
 const CLOUD_PULL_TTL_MS = 60_000;
 let setsHydrated = false;
 let localLoadInFlight: Promise<void> | null = null;
-let cloudPullInFlight: Promise<void> | null = null;
+let cloudPull: { userId: string; done: Promise<void> } | null = null;
 let lastCloudPull: { userId: string; at: number } | null = null;
 
 export interface LoadOptions {
@@ -106,189 +51,169 @@ interface SetStore {
   searchQuery: string;
 
   loadSets: (options?: LoadOptions) => Promise<void>;
+  /** Re-read this device's copy, e.g. after a different user signed in. */
+  reloadLocal: () => Promise<void>;
   addSet: (set: StudySet) => Promise<void>;
-  /** `background: true` marks a study-progress write, which the sync engine
-   *  coalesces for longer since it re-uploads the whole set row. */
+  /** `background: true` marks a study-progress write: it never brings a
+   *  deleted set back, and uploads less often than an edit. */
   updateSet: (set: StudySet, options?: QueueOptions) => Promise<void>;
-  hideLegacyOriginal: (id: string, replacementId: string) => Promise<void>;
-  restoreHiddenSet: (id: string) => Promise<void>;
+  /** Save what the editor changed since `base`, merged into the stored copy,
+   *  so edits, folder moves and study progress made meanwhile all survive. */
+  saveEdits: (id: string, base: SetContent, edited: SetContent) => Promise<StudySet>;
   removeSet: (id: string) => Promise<void>;
   setSearchQuery: (query: string) => void;
 }
 
-export const useSetStore = create<SetStore>((set, get) => ({
-  sets: [],
-  loading: false,
-  searchQuery: '',
+/** Fold in edits from a page that closed before it could save them. */
+async function recoverDrafts(): Promise<void> {
+  for (const { id, base, edited } of readDrafts()) {
+    try {
+      await changeSet(id, 'content', (current) =>
+        current
+          ? {
+              ...applyContent(current, mergeContent(base, edited, current).content),
+              updatedAt: Date.now(),
+            }
+          : null,
+      );
+      clearDraft(id);
+    } catch (error) {
+      console.error('Could not recover unsaved edits', error);
+    }
+  }
+}
 
-  loadSets: async (options?: LoadOptions) => {
-    // Local hydration happens once per session: after it, every write goes
-    // through this store, so re-reading IndexedDB on each page visit only
-    // cost a structured clone of every set (and a new `sets` identity).
-    if (!setsHydrated) {
-      localLoadInFlight ??= (async () => {
-        set({ loading: true });
+export const useSetStore = create<SetStore>((set, get) => {
+  /** Put the saved copy in the store unless it already has a newer one. */
+  const show = (saved: StudySet) => {
+    const existing = get().sets.find((s) => s.id === saved.id);
+    if (existing && existing.updatedAt > saved.updatedAt) return;
+    const others = get().sets.filter((s) => s.id !== saved.id);
+    set({ sets: isSetVisible(saved) ? sortSets([...others, saved]) : others });
+  };
+
+  onLocalChange((change) => {
+    if (change.kind !== 'set') return;
+    if (change.value) show(change.value);
+    else set({ sets: get().sets.filter((s) => s.id !== change.id) });
+  });
+
+  const commit = (saved: StudySet, options?: QueueOptions) => {
+    show(saved);
+    announceChange('set', saved.id);
+    queueSync('set', saved.id, options);
+  };
+
+  const signedInId = () => useAuthStore.getState().user?.id;
+
+  return {
+    sets: [],
+    loading: false,
+    searchQuery: '',
+
+    reloadLocal: async () => {
+      reloadActiveUser();
+      if (!setsHydrated) await recoverDrafts();
+      const sets = await getAllSets();
+      set({ sets: sortSets(sets.filter(isSetVisible)) });
+      setsHydrated = true;
+    },
+
+    loadSets: async (options?: LoadOptions) => {
+      // Local hydration happens once per session: after it, every write goes
+      // through this store, so re-reading IndexedDB on each page visit only
+      // cost a structured clone of every set (and a new `sets` identity).
+      if (!setsHydrated) {
+        localLoadInFlight ??= (async () => {
+          set({ loading: true });
+          try {
+            await get().reloadLocal();
+          } finally {
+            set({ loading: false });
+            localLoadInFlight = null;
+          }
+        })();
+        await localLoadInFlight;
+      }
+
+      // Local sets are on screen already; the rest is background work.
+      if (!isSupabaseConfigured()) return;
+      const user = await resolveAuthUser();
+      if (!user) return;
+
+      if (cloudPull?.userId === user.id) return cloudPull.done;
+      const fresh =
+        lastCloudPull?.userId === user.id && Date.now() - lastCloudPull.at < CLOUD_PULL_TTL_MS;
+      if (fresh && !options?.force) return;
+
+      const done = (async () => {
         try {
-          const localSets = await getAllSets();
-          const hydratedSets = backfillLegacyHiddenSets(localSets);
-
-          await Promise.all(
-            hydratedSets
-              .filter((candidate, index) => candidate !== localSets[index])
-              .map((candidate) => saveSet(candidate)),
-          );
-
-          // Merge rather than replace, so a set added while IndexedDB was
-          // being read is kept.
-          const loadedIds = new Set(hydratedSets.map((s) => s.id));
-          const addedMeanwhile = get().sets.filter((s) => !loadedIds.has(s.id));
-          set({ sets: sortSets([...hydratedSets.filter(isSetVisible), ...addedMeanwhile]) });
-          setsHydrated = true;
+          await pullSets(user.id);
+          lastCloudPull = { userId: user.id, at: Date.now() };
+        } catch (error) {
+          // Offline or signed out: local sets stay on screen, and the next
+          // visit, reconnect or tab focus tries again.
+          console.warn('Could not refresh sets from the cloud:', error);
         } finally {
-          set({ loading: false });
-          localLoadInFlight = null;
+          cloudPull = null;
         }
       })();
-      await localLoadInFlight;
-    }
+      cloudPull = { userId: user.id, done };
+      return done;
+    },
 
-    // Background cloud pull — non-blocking, offline-first
-    if (!isSupabaseConfigured()) return;
-    const user = await resolveAuthUser();
-    if (!user) return;
+    addSet: async (newSet: StudySet) => {
+      const userId = newSet.userId ?? signedInId();
+      const saved = await changeSet(newSet.id, 'content', () => ({ ...newSet, userId }));
+      if (saved) commit(saved);
+    },
 
-    if (cloudPullInFlight) return cloudPullInFlight;
-    const fresh =
-      lastCloudPull?.userId === user.id && Date.now() - lastCloudPull.at < CLOUD_PULL_TTL_MS;
-    if (fresh && !options?.force) return;
-
-    cloudPullInFlight = (async () => {
-      try {
-        // Pass ALL local sets — including hidden legacy-share duplicates —
-        // so the sync merge can preserve their hidden markers instead of
-        // resurrecting them (they are absent from get().sets).
-        const localForPull = await getAllSets();
-        const { merged, toUpload } = await pullSetsFromCloud(user.id, localForPull);
-        lastCloudPull = { userId: user.id, at: Date.now() };
-
-        // Recompute the merge against the freshest store state at commit
-        // time (no awaits between read and commit) so sets added or edited
-        // via debounce save during the async pull are not clobbered.
-        const currentSets = get().sets;
-        const currentMap = new Map(currentSets.map((s) => [s.id, s]));
-        const nextById = new Map(currentSets.map((s) => [s.id, s]));
-        const writes: StudySet[] = [];
-
-        for (const s of merged) {
-          const existing = currentMap.get(s.id);
-          if (!existing) {
-            // Not currently in the visible store (new cloud set, or a hidden
-            // set that lives only in IndexedDB). Adopt it — hidden ones are
-            // filtered out below but their markers are persisted via saveSet.
-            nextById.set(s.id, s);
-            writes.push(s);
-          } else if (s.updatedAt > existing.updatedAt) {
-            // Merged copy is strictly newer → adopt it (last-writer-wins).
-            nextById.set(s.id, s);
-            writes.push(s);
-          } else if (s.userId && existing.userId !== s.userId) {
-            // Only ownership metadata differs and the local copy is
-            // newer/equal: keep the newer local content (so a concurrent card
-            // edit is preserved instead of overwritten) but adopt the cloud
-            // userId, and the cloud share token when local has none (H1).
-            const patched = {
-              ...existing,
-              userId: s.userId,
-              shareToken: existing.shareToken ?? s.shareToken,
-            };
-            nextById.set(s.id, patched);
-            writes.push(patched);
+    updateSet: async (updated: StudySet, options?: QueueOptions) => {
+      const saved = await changeSet(
+        updated.id,
+        options?.background ? 'progress' : 'content',
+        (current) => {
+          if (options?.background) {
+            // Studying never changes what the cards say, so keep the stored
+            // text even if the study screen started from an older copy.
+            if (!current) return null;
+            const progress = applyContent(updated, contentOf(current));
+            return { ...progress, userId: current.userId, shareToken: current.shareToken };
           }
-          // Otherwise local is newer/equal with matching userId → keep as-is.
-        }
+          const userId = updated.userId || current?.userId || signedInId();
+          return { ...updated, userId, shareToken: current?.shareToken ?? updated.shareToken };
+        },
+      );
+      if (saved) commit(saved, options);
+    },
 
-        set({ sets: sortSets([...nextById.values()].filter(isSetVisible)) });
+    saveEdits: async (id, base, edited) => {
+      const saved = await changeSet(id, 'content', (current) => {
+        if (!current) return null;
+        const { content } = mergeContent(base, edited, current);
+        return {
+          ...applyContent(current, content),
+          userId: current.userId || signedInId(),
+          updatedAt: Date.now(),
+        };
+      });
+      if (!saved) throw new Error('This set no longer exists on this device.');
+      commit(saved);
+      return saved;
+    },
 
-        // Persist to IndexedDB outside the state-commit critical section.
-        await Promise.all(writes.map((s) => saveSet(s)));
+    removeSet: async (id: string) => {
+      const target = get().sets.find((s) => s.id === id);
+      const owner = target?.userId || signedInId();
+      await removeLocal('set', id, { cloudOwner: owner, reason: 'deleted' });
+      emitLocalChange({ kind: 'set', id, value: null });
+      // Same queue as uploads, so the delete always runs after an upload that
+      // is already on its way and cannot be undone by it.
+      queueSync('set', id);
+    },
 
-        // Locally-newer and local-only sets go through the sync queue, which
-        // moves inline images to Storage before upserting. Queue the freshest
-        // copy: an edit made during the pull must not be replaced in the
-        // queue by the older snapshot the merge started from.
-        for (const s of toUpload) queueSetSync(nextById.get(s.id) ?? s, user.id);
-      } catch {
-        // Silent — offline-first, local sets already displayed
-      } finally {
-        cloudPullInFlight = null;
-      }
-    })();
-    return cloudPullInFlight;
-  },
-
-  addSet: async (newSet: StudySet) => {
-    await saveSet(newSet);
-    const sets = sortSets([...get().sets, newSet].filter(isSetVisible));
-    set({ sets });
-
-    cloudSyncSet(newSet);
-  },
-
-  updateSet: async (updated: StudySet, options?: QueueOptions) => {
-    await saveSet(updated);
-    const remaining = get().sets.filter((s) => s.id !== updated.id);
-    const sets = sortSets(
-      (isSetVisible(updated) ? [...remaining, updated] : remaining).filter(isSetVisible),
-    );
-    set({ sets });
-
-    cloudSyncSet(updated, options);
-  },
-
-  hideLegacyOriginal: async (id: string, replacementId: string) => {
-    const target = get().sets.find((s) => s.id === id);
-    if (!target) return;
-
-    const hiddenSet: StudySet = {
-      ...target,
-      hiddenReason: 'legacy-share-replaced',
-      hiddenAt: Date.now(),
-      replacedBySetId: replacementId,
-    };
-
-    await saveSet(hiddenSet);
-    set({ sets: get().sets.filter((s) => s.id !== id) });
-  },
-
-  restoreHiddenSet: async (id: string) => {
-    const target = await getSet(id);
-    if (!target) return;
-
-    const restored: StudySet = {
-      ...target,
-      hiddenReason: undefined,
-      hiddenAt: undefined,
-      replacedBySetId: undefined,
-    };
-
-    await saveSet(restored);
-    set({ sets: sortSets([...get().sets, restored].filter(isSetVisible)) });
-  },
-
-  removeSet: async (id: string) => {
-    // Drop any queued cloud push first so it cannot re-create the row
-    // after the delete lands.
-    cancelSync('set', id);
-    await deleteSet(id);
-    set({ sets: get().sets.filter((s) => s.id !== id) });
-
-    // Delete from cloud so pullSetsFromCloud won't resurrect it
-    if (isSupabaseConfigured()) {
-      deleteSetFromCloud(id).catch(() => {});
-    }
-  },
-
-  setSearchQuery: (query: string) => {
-    set({ searchQuery: query });
-  },
-}));
+    setSearchQuery: (query: string) => {
+      set({ searchQuery: query });
+    },
+  };
+});

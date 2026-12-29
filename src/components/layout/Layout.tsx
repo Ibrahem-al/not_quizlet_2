@@ -91,15 +91,18 @@ function Layout({ children }: LayoutProps) {
           <div className="hidden md:flex items-center gap-2">
             {user ? (
               <>
-                <div
-                  className="flex items-center justify-center w-8 h-8 rounded-full text-xs font-bold"
+                <Link
+                  to="/account/settings"
+                  className="flex items-center justify-center w-8 h-8 rounded-full text-xs font-bold no-underline"
                   style={{
                     background: 'var(--color-primary)',
                     color: 'white',
                   }}
+                  aria-label="Account settings"
+                  title="Account settings"
                 >
                   {user.email?.charAt(0).toUpperCase() ?? 'U'}
-                </div>
+                </Link>
                 <button
                   onClick={() => signOut()}
                   className="flex items-center justify-center w-9 h-9 rounded-lg cursor-pointer transition-colors"
@@ -177,6 +180,16 @@ function Layout({ children }: LayoutProps) {
               Your Sets
             </NavLink>
             <hr style={{ border: 'none', borderTop: '1px solid var(--color-border)', margin: '0.5rem 0' }} />
+            {user && (
+              <NavLink
+                to="/account/settings"
+                className={navLinkClass}
+                style={{ color: 'var(--color-text)', padding: '0.5rem 0' }}
+                onClick={() => setMobileMenuOpen(false)}
+              >
+                Account Settings
+              </NavLink>
+            )}
             {user ? (
               <button
                 onClick={() => {

@@ -1,7 +1,9 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useMemo } from 'react';
 import type { StudySet, AnswerDirection, QuestionType } from '@/types';
-import type { PDFConfig } from '@/lib/pdfGenerator';
+import type { PDFConfig, PDFResult } from '@/lib/pdfGenerator';
 import { Modal } from '@/components/ui/Modal';
+import { useToastStore } from '@/stores/useToastStore';
+import { hasContent } from '@/lib/utils';
 import {
   FileText,
   ArrowLeftRight,
@@ -58,6 +60,8 @@ const DIRECTION_LABELS: { value: AnswerDirection; label: string; helper: string 
 // which blurred the number <input> after each digit. — M8)
 
 function Stepper({ value, onChange, min, max }: { value: number; onChange: (v: number) => void; min: number; max: number }) {
+  // Raw text while typing, so the field can be cleared before a new number.
+  const [draft, setDraft] = useState<string | null>(null);
   return (
     <div className="flex items-center gap-2">
       <button
@@ -70,8 +74,10 @@ function Stepper({ value, onChange, min, max }: { value: number; onChange: (v: n
       </button>
       <input
         type="number"
-        value={value}
+        value={draft ?? value}
+        onBlur={() => setDraft(null)}
         onChange={(e) => {
+          setDraft(e.target.value);
           const n = parseInt(e.target.value, 10);
           if (!isNaN(n)) onChange(Math.max(min, Math.min(max, n)));
         }}
@@ -144,19 +150,24 @@ function DirectionToggle({ value, onChange, helper }: { value: AnswerDirection; 
 export function PrintDialog({ isOpen, onClose, set }: PrintDialogProps) {
   const [view, setView] = useState<'picker' | 'test-config'>('picker');
   const [direction, setDirection] = useState<AnswerDirection>('term-to-def');
-  const [count, setCount] = useState(Math.min(set.cards.length, 20));
+  // The dialog stays mounted while the set is edited, so the wish is stored and
+  // limited to the cards that exist now. Blank cards cannot be printed.
+  const cardCount = useMemo(() => set.cards.filter(hasContent).length, [set.cards]);
+  const [wantedCount, setCount] = useState<number | null>(null);
+  const count = Math.min(wantedCount ?? 20, cardCount);
   const [generating, setGenerating] = useState<ActivityId | null>(null);
 
   // Test-specific state
   const [testDirection, setTestDirection] = useState<AnswerDirection>('term-to-def');
-  const [questionCount, setQuestionCount] = useState(Math.min(set.cards.length, 20));
+  const maxQuestions = Math.max(cardCount * 3, 50);
+  const [wantedQuestions, setQuestionCount] = useState<number | null>(null);
+  const questionCount = Math.min(wantedQuestions ?? Math.min(cardCount, 20), maxQuestions);
   const [writtenEnabled, setWrittenEnabled] = useState(true);
   const [mcEnabled, setMcEnabled] = useState(true);
   const [tfEnabled, setTfEnabled] = useState(true);
   const [multiAnswerMC, setMultiAnswerMC] = useState(false);
 
-  const cardCount = set.cards.length;
-  const maxQuestions = Math.max(cardCount * 3, 50);
+  const addToast = useToastStore((s) => s.addToast);
   const directionHelper = DIRECTION_LABELS.find((d) => d.value === direction)?.helper ?? '';
   const testDirHelper = DIRECTION_LABELS.find((d) => d.value === testDirection)?.helper ?? '';
 
@@ -177,20 +188,28 @@ export function PrintDialog({ isOpen, onClose, set }: PrintDialogProps) {
     setGenerating(activityId);
     try {
       const gen = await import('@/lib/pdfGenerator');
+      let result: PDFResult;
       switch (activityId) {
-        case 'test': await gen.generateTestPDF(set, cfg); break;
-        case 'line-matching': await gen.generateLineMatchingPDF(set, cfg); break;
-        case 'flashcards': await gen.generateFlashcardsPDF(set, cfg); break;
-        case 'matching-game': await gen.generateMatchingGamePDF(set, cfg); break;
-        case 'cut-and-glue': await gen.generateCutAndGluePDF(set, cfg); break;
-        case 'lift-the-flap': await gen.generateLiftTheFlapPDF(set, cfg); break;
+        case 'test': result = await gen.generateTestPDF(set, cfg); break;
+        case 'line-matching': result = await gen.generateLineMatchingPDF(set, cfg); break;
+        case 'flashcards': result = await gen.generateFlashcardsPDF(set, cfg); break;
+        case 'matching-game': result = await gen.generateMatchingGamePDF(set, cfg); break;
+        case 'cut-and-glue': result = await gen.generateCutAndGluePDF(set, cfg); break;
+        case 'lift-the-flap': result = await gen.generateLiftTheFlapPDF(set, cfg); break;
+      }
+      if (result.missingImages > 0) {
+        addToast(
+          'warning',
+          `The PDF was made, but ${result.missingImages} picture(s) could not be loaded. Check your connection and print again.`,
+        );
       }
     } catch (err) {
       console.error('PDF generation failed:', err);
+      addToast('error', `The PDF could not be made. ${err instanceof Error ? err.message : ''}`.trim());
     } finally {
       setGenerating(null);
     }
-  }, [set]);
+  }, [set, addToast]);
 
   const handleActivityClick = useCallback((id: ActivityId) => {
     if (id === 'test') {
@@ -205,7 +224,6 @@ export function PrintDialog({ isOpen, onClose, set }: PrintDialogProps) {
     if (writtenEnabled) types.push('written');
     if (mcEnabled) types.push('multiple-choice');
     if (tfEnabled) types.push('true-false');
-    if (types.length === 0) types.push('written');
 
     handleGenerate('test', {
       direction: testDirection,
@@ -215,17 +233,21 @@ export function PrintDialog({ isOpen, onClose, set }: PrintDialogProps) {
     });
   }, [testDirection, questionCount, writtenEnabled, mcEnabled, tfEnabled, multiAnswerMC, handleGenerate]);
 
+  const noTypes = !writtenEnabled && !mcEnabled && !tfEnabled;
+
   return (
-    <Modal isOpen={isOpen} onClose={onClose} size="lg">
+    <Modal
+      isOpen={isOpen}
+      onClose={onClose}
+      title={view === 'picker' ? 'Print Activities' : 'Printable Test'}
+      size="lg"
+    >
       {view === 'picker' ? (
         <div>
           {/* Header */}
           <div className="mb-5">
-            <h2 className="text-lg font-semibold" style={{ color: 'var(--color-text)', fontFamily: 'var(--font-sans)' }}>
-              Print Activities
-            </h2>
-            <p className="text-sm mt-0.5" style={{ color: 'var(--color-text-tertiary)' }}>
-              {cardCount} cards in this set
+            <p className="text-sm -mt-3" style={{ color: 'var(--color-text-tertiary)' }}>
+              {cardCount} {cardCount === 1 ? 'card' : 'cards'} in this set
             </p>
           </div>
 
@@ -236,7 +258,7 @@ export function PrintDialog({ isOpen, onClose, set }: PrintDialogProps) {
               <label className="block text-sm font-medium mb-2" style={{ color: 'var(--color-text-secondary)' }}>
                 Number of Cards
               </label>
-              <Stepper value={count} onChange={(v) => setCount(clampCount(v))} min={1} max={cardCount} />
+              <Stepper value={count} onChange={(v) => setCount(clampCount(v))} min={Math.min(1, cardCount)} max={cardCount} />
               <PresetButtons
                 presets={[...presets.map((n) => ({ label: String(n), value: n })), { label: `All (${cardCount})`, value: cardCount }]}
                 current={count}
@@ -317,9 +339,6 @@ export function PrintDialog({ isOpen, onClose, set }: PrintDialogProps) {
               <ChevronLeft size={16} />
               Back to activities
             </button>
-            <h2 className="text-lg font-semibold" style={{ color: 'var(--color-text)', fontFamily: 'var(--font-sans)' }}>
-              Printable Test
-            </h2>
             <p className="text-sm mt-0.5" style={{ color: 'var(--color-text-tertiary)' }}>
               Configure your test before generating
             </p>
@@ -394,21 +413,30 @@ export function PrintDialog({ isOpen, onClose, set }: PrintDialogProps) {
               />
               {questionCount > cardCount && (
                 <p className="text-xs mt-2" style={{ color: 'var(--color-text-tertiary)' }}>
-                  Cards will repeat evenly — each card appears at least {Math.ceil(questionCount / cardCount)} times
+                  Cards will repeat evenly — each card appears at least{' '}
+                  {Math.floor(questionCount / cardCount) === 1
+                    ? 'once'
+                    : `${Math.floor(questionCount / cardCount)} times`}
                 </p>
               )}
             </div>
 
+            {noTypes && (
+              <p className="text-xs" style={{ color: 'var(--color-warning)' }}>
+                Pick at least one question type.
+              </p>
+            )}
+
             {/* Generate button */}
             <button
               onClick={handleTestGenerate}
-              disabled={!!generating}
+              disabled={!!generating || noTypes}
               className="w-full flex items-center justify-center gap-2 py-3 rounded-xl text-sm font-semibold cursor-pointer transition-opacity"
               style={{
                 background: 'linear-gradient(135deg, #14578a, #1b6ca8)',
                 color: 'white',
                 border: 'none',
-                opacity: generating ? 0.7 : 1,
+                opacity: generating || noTypes ? 0.7 : 1,
               }}
             >
               {generating === 'test' ? (

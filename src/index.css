@@ -63,6 +63,7 @@
 }
 
 .dark {
+  color-scheme: dark; /* checkboxes, number arrows and other native controls */
   --color-primary: #62aede;
   --color-primary-hover: #85c2e8;
   --color-primary-light: rgba(27, 108, 168, 0.18);
@@ -175,6 +176,10 @@ p { text-wrap: pretty; }
 }
 
 .ProseMirror { outline: none; min-height: 2rem; }
+/* Each paragraph takes its direction from its own text, so Arabic reads right to
+   left (with punctuation on the correct side) next to English cards. */
+:is(.ProseMirror, .card-preview, .study-content),
+:is(.ProseMirror, .card-preview, .study-content) :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, div) { unicode-bidi: plaintext; }
 .ProseMirror p.is-editor-empty:first-child::before {
   content: attr(data-placeholder);
   float: left;

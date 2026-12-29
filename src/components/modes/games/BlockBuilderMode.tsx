@@ -95,7 +95,7 @@ function ConfigScreen({ onStart, cardCount }: { onStart: (config: GameConfig) =>
   const [difficulty, setDifficulty] = useState<Difficulty>('medium');
   const [types, setTypes] = useState<QuestionType[]>(['multiple-choice', 'true-false', 'written']);
   const [direction, setDirection] = useState<AnswerDirection>('term-to-def');
-  const [length, setLength] = useState<number | 'endless'>(Math.min(10, Math.max(5, cardCount)));
+  const [length, setLength] = useState<number | 'endless'>(cardCount >= 10 ? 10 : 5);
 
   const toggleType = (type: QuestionType) =>
     setTypes((prev) => (prev.includes(type) ? (prev.length > 1 ? prev.filter((t) => t !== type) : prev) : [...prev, type]));
@@ -536,7 +536,7 @@ function BlockBuilderMode({ cards, setId, exitUrl }: BlockBuilderModeProps) {
   useEffect(() => {
     if (!playing || feedback !== 'wrong' || ending) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !e.repeat) {
         e.preventDefault();
         advance();
       }
@@ -550,6 +550,8 @@ function BlockBuilderMode({ cards, setId, exitUrl }: BlockBuilderModeProps) {
   if (phase === 'won' || phase === 'lost') {
     const accuracy = answered > 0 ? Math.round((correct / answered) * 100) : 0;
     const endless = !!config?.endless;
+    // Running out of questions below the summit also ends the climb.
+    const burned = lavaUnits >= blocks.length + LAVA_GRACE;
     const stars = endless
       ? blocks.length >= 30 ? 3 : blocks.length >= 18 ? 2 : blocks.length >= 8 ? 1 : 0
       : phase === 'won' ? (accuracy >= 95 ? 3 : accuracy >= 80 ? 2 : 1) : 0;
@@ -557,13 +559,15 @@ function BlockBuilderMode({ cards, setId, exitUrl }: BlockBuilderModeProps) {
       <div className="relative min-h-[calc(100dvh-8rem)] flex items-center px-4 pt-24 pb-10">
         <ResultsPanel
           mascot={<Mascot mood={phase === 'won' || stars > 0 ? 'celebrate' : 'sad'} color="#f2b33d" accessory="hardhat" size={112} />}
-          title={endless ? `${blocks.length} blocks high` : phase === 'won' ? 'You reached the summit' : 'The lava caught up'}
+          title={endless ? `${blocks.length} blocks high` : phase === 'won' ? 'You reached the summit' : burned ? 'The lava caught up' : 'Out of questions'}
           subtitle={
             endless
               ? 'Endless run over.'
               : phase === 'won'
                 ? `${correct} of ${answered} right on the way up.`
-                : 'Review the cards you missed and climb again.'
+                : burned || summitUnits === null
+                  ? 'Review the cards you missed and climb again.'
+                  : `You stacked ${blocks.length} of the ${summitUnits} blocks you needed.`
           }
           stars={stars}
           score={score}

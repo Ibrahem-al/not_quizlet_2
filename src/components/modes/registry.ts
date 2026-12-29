@@ -50,7 +50,8 @@ export const MIN_CARDS: Record<StudyMode, number> = {
 };
 
 export function isStudyMode(mode: string | undefined): mode is StudyMode {
-  return !!mode && mode in MODE_COMPONENTS;
+  // Own keys only: `in` would also accept "constructor" or "toString".
+  return !!mode && Object.hasOwn(MODE_COMPONENTS, mode);
 }
 
 /** Fetch a mode's chunk ahead of navigation (hover/focus on its button). */

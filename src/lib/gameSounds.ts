@@ -32,11 +32,14 @@ function getContext(): AudioContext | null {
     ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!Ctor) return null;
   if (!ctx) ctx = new Ctor();
-  if (ctx.state === 'suspended') void ctx.resume();
   return ctx;
 }
 
+/** Used when the choice can't be stored (private mode, storage full). */
+let mutedFallback: boolean | null = null;
+
 export function isSoundMuted(): boolean {
+  if (mutedFallback !== null) return mutedFallback;
   try {
     return localStorage.getItem(MUTE_KEY) === '1';
   } catch {
@@ -47,8 +50,10 @@ export function isSoundMuted(): boolean {
 export function setSoundMuted(muted: boolean): void {
   try {
     localStorage.setItem(MUTE_KEY, muted ? '1' : '0');
+    mutedFallback = null;
   } catch {
-    // storage unavailable — mute state just won't persist
+    // storage unavailable — mute still works, it just won't persist
+    mutedFallback = muted;
   }
 }
 
@@ -63,10 +68,28 @@ interface Tone {
   glideTo?: number;
 }
 
+/** Sounds held back longer than this while audio was blocked are dropped. */
+const STALE_MS = 1000;
+
 function playTones(tones: Tone[]): void {
   const audio = getContext();
   if (!audio) return;
+  if (audio.state === 'running') {
+    schedule(audio, tones);
+    return;
+  }
+  // Suspended (autoplay rules) or interrupted (iOS call, app switch). Tones queued
+  // on a stopped clock would all play at once on resume, so wait and skip old ones.
+  const asked = Date.now();
+  audio
+    .resume()
+    .then(() => {
+      if (Date.now() - asked < STALE_MS) schedule(audio, tones);
+    })
+    .catch(() => {});
+}
 
+function schedule(audio: AudioContext, tones: Tone[]): void {
   const now = audio.currentTime;
   for (const t of tones) {
     const start = now + (t.at ?? 0);

@@ -9,6 +9,7 @@ import { PasswordStrengthMeter } from '@/components/PasswordStrengthMeter';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { useToastStore } from '@/stores/useToastStore';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { authErrorMessage } from './authErrors';
 
 export default function AccountSettingsPage() {
   const [currentPassword, setCurrentPassword] = useState('');
@@ -32,7 +33,7 @@ export default function AccountSettingsPage() {
   // flips loading off, leaving the page permanently blank.
   useEffect(() => {
     if (!authLoading && !user) {
-      navigate('/signin', { replace: true });
+      navigate('/signin', { replace: true, state: { returnTo: '/account/settings' } });
     }
   }, [authLoading, user, navigate]);
 
@@ -81,7 +82,12 @@ export default function AccountSettingsPage() {
       });
 
       if (signInError) {
-        setError('Current password is incorrect.');
+        // Only blame the password when that is what the server said.
+        setError(
+          signInError.code === 'invalid_credentials'
+            ? 'Current password is incorrect.'
+            : authErrorMessage(signInError),
+        );
         setLoading(false);
         return;
       }
@@ -103,7 +109,7 @@ export default function AccountSettingsPage() {
       });
 
       if (updateError) {
-        setError(updateError.message);
+        setError(authErrorMessage(updateError));
         return;
       }
 

@@ -21,20 +21,17 @@ import {
   Copy,
 } from 'lucide-react';
 import type { Card, StudySet } from '@/types';
-import { generateId, stripHtml } from '@/lib/utils';
+import { generateId, hasDefinitionContent, hasTermContent, stripHtml } from '@/lib/utils';
 import { useSetStore } from '@/stores/useSetStore';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { useFilterStore } from '@/stores/useFilterStore';
 import { useToastStore } from '@/stores/useToastStore';
 import { isSupabaseConfigured } from '@/lib/supabase';
-import {
-  createLegacyShareConflictError,
-  generateShareToken,
-  getShareLinkErrorMessage,
-  isLegacyShareConflict,
-  removeShareToken,
-  syncSetToCloud,
-} from '@/lib/cloudSync';
+import { getShareLinkErrorMessage } from '@/lib/cloudSync';
+import { clearDraft, writeDraft } from '@/lib/drafts';
+import { contentOf, type SetContent } from '@/lib/setMerge';
+import { copyText, shareSet, unshareSet } from '@/lib/sharing';
+import { resolveSetId, useSyncStatusStore } from '@/lib/syncEngine';
 import PageTransition from '@/components/layout/PageTransition';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
@@ -61,7 +58,9 @@ function useMountOnFirstOpen(open: boolean): boolean {
   return opened || open;
 }
 
-type SaveStatus = 'saved' | 'saving' | 'unsaved';
+type SaveStatus = 'saved' | 'saving' | 'unsaved' | 'error';
+
+const SAVE_DELAY_MS = 1500;
 
 function createEmptyCard(): Card {
   return {
@@ -77,39 +76,12 @@ function createEmptyCard(): Card {
   };
 }
 
-function normalizeSetForShare(set: StudySet, userId: string): StudySet {
-  if (set.userId === userId) return set;
-  return {
-    ...set,
-    userId,
-    updatedAt: Date.now(),
-  };
-}
-
-function getLegacyShareCopyTitle(title: string): string {
-  return title.endsWith(' (Shared copy)') ? title : `${title} (Shared copy)`;
-}
-
-function createLegacyShareCopy(set: StudySet, userId: string): StudySet {
-  const now = Date.now();
-  return {
-    ...set,
-    id: generateId(),
-    title: getLegacyShareCopyTitle(set.title),
-    createdAt: now,
-    updatedAt: now,
-    userId,
-    shareToken: undefined,
-  };
-}
-
 function SetDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const sets = useSetStore((s) => s.sets);
   const addSet = useSetStore((s) => s.addSet);
-  const hideLegacyOriginal = useSetStore((s) => s.hideLegacyOriginal);
-  const updateSet = useSetStore((s) => s.updateSet);
+  const saveEdits = useSetStore((s) => s.saveEdits);
   const loadSets = useSetStore((s) => s.loadSets);
   const user = useAuthStore((s) => s.user);
 
@@ -142,6 +114,14 @@ function SetDetailPage() {
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const localSetRef = useRef<StudySet | null>(null);
   localSetRef.current = localSet;
+  /** Content the unsaved edits started from, for merging on save. */
+  const baseRef = useRef<SetContent | null>(null);
+  /** `baseRef` of a save that has not finished yet. */
+  const savingBaseRef = useRef<SetContent | null>(null);
+  /** Counts edits, so a save can tell whether more were made meanwhile. */
+  const editCountRef = useRef(0);
+  const savedCountRef = useRef(0);
+  const syncError = useSyncStatusStore((s) => (id ? s.itemErrors[`set:${id}`] : undefined));
 
   // Snapshot of the title as it was when the user started editing, used to
   // revert if they blank it out entirely (L11).
@@ -167,14 +147,29 @@ function SetDetailPage() {
     void loadSets().then(() => setLoaded(true));
   }, [loadSets]);
 
-  // Adopt the resolved set into the local working copy once available.
+  // Follow the stored set: on open, and whenever another tab, another device
+  // or a study session changes it. Unsaved typing is never replaced; it is
+  // merged with the newer copy when it is saved.
   useEffect(() => {
-    // Adopt as soon as the set is available locally — no need to wait for
-    // the background cloud pull that loadSets() also resolves after.
-    if (found && !localSet) {
-      setLocalSet(found);
+    if (!found) return;
+    const hasUnsavedEdits = editCountRef.current !== savedCountRef.current;
+    if (localSetRef.current && hasUnsavedEdits) {
+      setLocalSet((prev) =>
+        prev ? { ...prev, shareToken: found.shareToken, userId: found.userId } : prev,
+      );
+      return;
     }
-  }, [found, localSet]);
+    baseRef.current = contentOf(found);
+    setLocalSet(found);
+  }, [found]);
+
+  // An old address can point to a set that was merged into another one.
+  useEffect(() => {
+    if (!loaded || found || !id) return;
+    void resolveSetId(id).then((current) => {
+      if (current !== id) navigate(`/sets/${current}`, { replace: true });
+    });
+  }, [loaded, found, id, navigate]);
 
   // Warm the study screen and the most-used mode while the user edits.
   useEffect(() => {
@@ -249,50 +244,71 @@ function SetDetailPage() {
     setFilterOpen(false);
   }, [setFilteredCardIds]);
 
-  // Debounced auto-save (5 seconds)
-  const scheduleSave = useCallback(() => {
-    setSaveStatus('unsaved');
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(() => {
-      // Null the ref before saving so the unmount cleanup (which uses it as its
-      // "unsaved changes" guard) doesn't perform a redundant save (L10).
-      saveTimerRef.current = null;
-      const current = localSetRef.current;
-      if (current) {
-        setSaveStatus('saving');
-        void updateSet({ ...current, updatedAt: Date.now() }).then(() => {
-          setSaveStatus('saved');
-        });
-      }
-    }, 5000);
-  }, [updateSet]);
-
-  const handleManualSave = useCallback(() => {
+  const save = useCallback(async (): Promise<boolean> => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
     const current = localSetRef.current;
-    if (current) {
-      setSaveStatus('saving');
-      void updateSet({ ...current, updatedAt: Date.now() }).then(() => {
-        setSaveStatus('saved');
-      });
-    }
-  }, [updateSet]);
+    const base = baseRef.current;
+    const count = editCountRef.current;
+    if (!current || !base || count === savedCountRef.current) return true;
 
-  // Clean up timer on unmount; save immediately if unsaved
+    const edited = contentOf(current);
+    savedCountRef.current = count;
+    savingBaseRef.current ??= base;
+    // Typing from here on is an edit of what is being saved now.
+    baseRef.current = edited;
+    setSaveStatus('saving');
+    try {
+      const stillStored = useSetStore.getState().sets.some((s) => s.id === current.id);
+      if (stillStored) await saveEdits(current.id, base, edited);
+      // Deleted elsewhere while being edited here: keep the edited copy.
+      else await addSet({ ...current, updatedAt: Date.now() });
+      clearDraft(current.id);
+      savingBaseRef.current = null;
+      if (editCountRef.current === count) setSaveStatus('saved');
+      return true;
+    } catch (error) {
+      console.error('Failed to save set', error);
+      // Unsaved again, starting from the same base as before.
+      savedCountRef.current = -1;
+      baseRef.current = savingBaseRef.current ?? base;
+      savingBaseRef.current = null;
+      setSaveStatus('error');
+      addToast('error', 'Your changes could not be saved on this device. Please try again.');
+      return false;
+    }
+  }, [saveEdits, addSet, addToast]);
+
+  const scheduleSave = useCallback(() => {
+    editCountRef.current += 1;
+    setSaveStatus('unsaved');
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => void save(), SAVE_DELAY_MS);
+  }, [save]);
+
+  // Save right away when leaving the page, switching apps or closing the tab.
   useEffect(() => {
-    return () => {
-      if (saveTimerRef.current) {
-        clearTimeout(saveTimerRef.current);
-        const current = localSetRef.current;
-        if (current) {
-          void updateSet({ ...current, updatedAt: Date.now() });
-        }
-      }
+    const saveNow = () => {
+      const current = localSetRef.current;
+      const unsaved = editCountRef.current !== savedCountRef.current;
+      const base = savingBaseRef.current ?? (unsaved ? baseRef.current : null);
+      if (current && base) writeDraft({ id: current.id, base, edited: contentOf(current) });
+      void save();
     };
-  }, [updateSet]);
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') saveNow();
+    };
+    const onPageHide = saveNow;
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onPageHide);
+      void save();
+    };
+  }, [save]);
 
   // Controlled title/description: every keystroke updates the working copy and
   // schedules a save, so an un-blurred edit is never lost on navigation (L11).
@@ -417,77 +433,33 @@ function SetDetailPage() {
     setSharing(true);
 
     try {
+      if (!(await save())) return;
       if (localSet.shareToken) {
-        await removeShareToken(localSet.id);
-        const nextSet = { ...localSet, shareToken: undefined };
-        await updateSet(nextSet);
-        setLocalSet(nextSet);
+        await unshareSet(localSet.id);
         addToast('info', 'Share link removed.');
       } else {
-        const normalizedSet = normalizeSetForShare(localSet, user.id);
-        if (normalizedSet !== localSet) {
-          await updateSet(normalizedSet);
-          setLocalSet(normalizedSet);
-        }
-
-        try {
-          const syncedSet = await syncSetToCloud(normalizedSet);
-          const token = await generateShareToken(syncedSet);
-          const nextSet = { ...syncedSet, shareToken: token };
-          await updateSet(nextSet);
-          setLocalSet(nextSet);
-
-          const url = `${window.location.origin}/shared/${token}`;
-          await navigator.clipboard.writeText(url).catch(() => {});
-          addToast('success', 'Share link created and copied to clipboard!');
-        } catch (error) {
-          if (!isLegacyShareConflict(error)) {
-            throw error;
-          }
-
-          console.warn('Legacy share conflict detected; creating repaired copy.', {
-            setId: normalizedSet.id,
-            userId: user.id,
-            error,
-          });
-
-          const repairedCopy = createLegacyShareCopy(normalizedSet, user.id);
-
-          try {
-            const syncedCopy = await syncSetToCloud(repairedCopy);
-            const token = await generateShareToken(syncedCopy);
-            const sharedCopy = { ...syncedCopy, shareToken: token };
-            await addSet(sharedCopy);
-            await hideLegacyOriginal(normalizedSet.id, sharedCopy.id);
-            setLocalSet(sharedCopy);
-
-            const url = `${window.location.origin}/shared/${token}`;
-            await navigator.clipboard.writeText(url).catch(() => {});
-            navigate(`/sets/${sharedCopy.id}`);
-            addToast('success', 'Created and shared a repaired copy. The original legacy set was archived from view.');
-          } catch (repairError) {
-            console.error('Legacy share repair failed.', repairError);
-            throw createLegacyShareConflictError(
-              repairError instanceof Error ? repairError.message : String(repairError),
-            );
-          }
-        }
+        const shared = await shareSet(localSet.id);
+        const copied = await copyText(`${window.location.origin}/shared/${shared.token}`);
+        addToast(
+          'success',
+          copied
+            ? 'Share link created and copied to clipboard!'
+            : 'Share link created. Use Copy Link to copy it.',
+        );
+        if (shared.id !== localSet.id) navigate(`/sets/${shared.id}`, { replace: true });
       }
     } catch (error) {
+      console.error('Sharing failed.', error);
       addToast('error', getShareLinkErrorMessage(error));
     } finally {
       setSharing(false);
     }
-  }, [localSet, user, addToast, addSet, hideLegacyOriginal, navigate, updateSet]);
+  }, [localSet, user, addToast, navigate, save]);
 
   const handleCopyShareLink = useCallback(async () => {
     if (!shareUrl) return;
-    try {
-      await navigator.clipboard.writeText(shareUrl);
-      addToast('success', 'Link copied to clipboard!');
-    } catch {
-      addToast('error', 'Failed to copy link.');
-    }
+    if (await copyText(shareUrl)) addToast('success', 'Link copied to clipboard!');
+    else addToast('error', 'Failed to copy link.');
   }, [shareUrl, addToast]);
 
   const studyModes = useMemo(
@@ -575,7 +547,18 @@ function SetDetailPage() {
               Unsaved changes
             </span>
           )}
+          {saveStatus === 'error' && (
+            <span className="text-sm" style={{ color: 'var(--color-danger)' }}>
+              Not saved
+            </span>
+          )}
         </div>
+
+        {user && syncError && (
+          <p role="status" className="text-sm mb-2 text-end" style={{ color: 'var(--color-warning)' }}>
+            Saved on this device only. {syncError}
+          </p>
+        )}
 
         {/* Header: Title */}
         <div className="mb-1">
@@ -936,8 +919,8 @@ function SetDetailPage() {
           <Button
             variant="secondary"
             icon={<Save size={18} />}
-            onClick={handleManualSave}
-            disabled={saveStatus !== 'unsaved'}
+            onClick={() => void save()}
+            disabled={saveStatus !== 'unsaved' && saveStatus !== 'error'}
           >
             {saveStatus === 'saving' ? 'Saving...' : saveStatus === 'saved' ? 'Saved' : 'Save'}
           </Button>
@@ -957,7 +940,15 @@ function SetDetailPage() {
               isOpen={gameBrowserOpen}
               onClose={() => setGameBrowserOpen(false)}
               setId={localSet.id}
-              cardCount={filterApplied ? activeCardCount : localSet.cards.length}
+              cardCount={
+                // Games skip cards that miss a side, so don't count them.
+                localSet.cards.filter(
+                  (c) =>
+                    hasTermContent(c) &&
+                    hasDefinitionContent(c) &&
+                    !(filterApplied && excludedCardIds.has(c.id)),
+                ).length
+              }
             />
           )}
 

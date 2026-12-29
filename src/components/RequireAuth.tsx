@@ -33,7 +33,7 @@ export default function RequireAuth({ children }: RequireAuthProps) {
 
   // Not authenticated — redirect to sign in, preserving intended destination
   if (!user) {
-    return <Navigate to="/signin" state={{ returnTo: location.pathname }} replace />;
+    return <Navigate to="/signin" state={{ returnTo: location.pathname + location.search }} replace />;
   }
 
   return <>{children}</>;

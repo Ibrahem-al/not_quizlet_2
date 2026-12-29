@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { Link, useNavigate, useLocation } from 'react-router-dom';
+import { Link, Navigate, useNavigate, useLocation } from 'react-router-dom';
 import { Eye, EyeOff, LogIn } from 'lucide-react';
 import PageTransition from '@/components/layout/PageTransition';
 import { Button } from '@/components/ui/Button';
@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/Input';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { useToastStore } from '@/stores/useToastStore';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { authErrorMessage } from './authErrors';
 
 export default function SignInPage() {
   const [email, setEmail] = useState('');
@@ -19,6 +20,7 @@ export default function SignInPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const returnTo = (location.state as { returnTo?: string })?.returnTo || '/';
+  const user = useAuthStore((s) => s.user);
   const setUser = useAuthStore((s) => s.setUser);
   const addToast = useToastStore((s) => s.addToast);
 
@@ -52,7 +54,7 @@ export default function SignInPage() {
       if (signInError) {
         // Failed-attempt accounting happens server-side; the client-side
         // record_failed_login RPC was revoked in migration 005 (L26).
-        setError(signInError.message);
+        setError(authErrorMessage(signInError));
         return;
       }
 
@@ -66,6 +68,11 @@ export default function SignInPage() {
     } finally {
       setLoading(false);
     }
+  }
+
+  // Already signed in (bookmark, back button, or just after signing in).
+  if (user) {
+    return <Navigate to={returnTo} replace />;
   }
 
   return (
@@ -180,6 +187,7 @@ export default function SignInPage() {
                 Don&apos;t have an account?{' '}
                 <Link
                   to="/signup"
+                  state={location.state}
                   className="font-medium hover:underline"
                   style={{ color: 'var(--color-primary)' }}
                 >

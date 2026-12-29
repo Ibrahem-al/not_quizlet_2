@@ -1,10 +1,9 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import type { Card, QuestionType } from '@/types';
 import { useNavigate } from 'react-router-dom';
-import { recordReview } from '@/lib/spaced-repetition';
-import { useSetStore } from '@/stores/useSetStore';
-import { shuffleArray, stripHtml, normalizeAnswer, fairRepeatCards } from '@/lib/utils';
+import { saveReview } from '@/lib/spaced-repetition';
+import { shuffleArray, stripHtml, normalizeAnswer, fairRepeatCards, hasTextContent } from '@/lib/utils';
 import {
   buildEquivalenceGroups,
   getEquivalentAnswers,
@@ -47,7 +46,13 @@ function buildQuestions(cards: Card[], questionCount: number = 20): Question[] {
 
   for (let i = 0; i < sessionCards.length; i++) {
     const card = sessionCards[i];
-    const type: QuestionType = TYPE_PATTERN[i % TYPE_PATTERN.length];
+    let type: QuestionType = TYPE_PATTERN[i % TYPE_PATTERN.length];
+    // An image can't be typed, so those cards never get a written question.
+    const canType = hasTextContent(card.definition);
+    if (type === 'written' && !canType) type = 'multiple-choice';
+    if (type === 'multiple-choice' && !canType && getWrongOptionPool(card, cards, groups).length < 1) {
+      type = 'true-false';
+    }
 
     const correctAnswers = getEquivalentAnswers(card, 'definition', groups);
 
@@ -115,11 +120,13 @@ function buildQuestions(cards: Card[], questionCount: number = 20): Question[] {
 function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
   const navigate = useNavigate();
   const exitTo = exitUrl ?? `/sets/${setId}`;
-  const updateSet = useSetStore((s) => s.updateSet);
-  const sets = useSetStore((s) => s.sets);
 
   const [phase, setPhase] = useState<'config' | 'learning' | 'complete'>('config');
-  const [questionCount, setQuestionCount] = useState(Math.min(20, cards.length));
+  // Kept as text so the field can be cleared while typing a new number.
+  const [countText, setCountText] = useState(String(Math.min(20, cards.length)));
+  const maxCount = Math.max(500, cards.length);
+  const questionCount = Math.min(maxCount, Math.max(1, parseInt(countText, 10) || 1));
+  const setQuestionCount = (n: number) => setCountText(String(Math.min(maxCount, Math.max(1, n))));
   const [questions, setQuestions] = useState<Question[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [userAnswer, setUserAnswer] = useState('');
@@ -131,6 +138,12 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
   const [missedQuestions, setMissedQuestions] = useState<Question[]>([]);
   const [reviewStartIndex, setReviewStartIndex] = useState<number | null>(null);
 
+  // Index of the last question already saved. A double click lands on the old
+  // buttons while they animate out, and must not save or skip a second time.
+  const savedIndexRef = useRef(-1);
+  const questionStartRef = useRef(0);
+  const timeSpentRef = useRef(0);
+
   const presets = [5, 10, 20, 50].filter((n) => n <= cards.length * 3);
 
   const currentQuestion = questions[currentIndex];
@@ -141,6 +154,7 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
   const checkAnswer = useCallback(
     (answer: string) => {
       if (feedback) return; // Already answered
+      timeSpentRef.current = Date.now() - questionStartRef.current;
 
       const isCorrect = gradeWrittenAnswer(answer, currentQuestion.correctAnswers);
       setFeedback(isCorrect ? 'correct' : 'wrong');
@@ -152,6 +166,7 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
   const checkMC = useCallback(
     (option: string) => {
       if (feedback) return;
+      timeSpentRef.current = Date.now() - questionStartRef.current;
       setSelectedOption(option);
 
       const normalizedOption = normalizeAnswer(option);
@@ -167,6 +182,7 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
   const checkTF = useCallback(
     (answer: boolean) => {
       if (feedback) return;
+      timeSpentRef.current = Date.now() - questionStartRef.current;
 
       const isCorrect = answer === currentQuestion.tfPair?.isCorrect;
       setFeedback(isCorrect ? 'correct' : 'wrong');
@@ -177,21 +193,10 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
 
   const recordAndAdvance = useCallback(
     (quality: number) => {
-      // Fire-and-forget spaced repetition
-      const studySet = sets.find((s) => s.id === setId);
-      if (studySet) {
-        // Base the review on the card's CURRENT store state (not the stale
-        // snapshot captured at buildQuestions time) so repeated occurrences of
-        // the same card compound SM-2 scheduling and preserve review history.
-        const base =
-          studySet.cards.find((c) => c.id === currentQuestion.card.id) ??
-          currentQuestion.card;
-        const updatedCard = recordReview(base, quality, 'learn');
-        const updatedCards = studySet.cards.map((c) =>
-          c.id === updatedCard.id ? updatedCard : c,
-        );
-        updateSet({ ...studySet, cards: updatedCards, updatedAt: Date.now() }, { background: true });
-      }
+      if (savedIndexRef.current >= currentIndex) return;
+      savedIndexRef.current = currentIndex;
+      saveReview(setId, currentQuestion.card.id, quality, 'learn', timeSpentRef.current);
+      questionStartRef.current = Date.now();
 
       // Missed questions (quality 1 = answered wrong) queue up for one
       // review round, appended after the main session ends.
@@ -212,13 +217,13 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
           setSessionComplete(true);
         }
       } else {
-        setCurrentIndex((prev) => prev + 1);
+        setCurrentIndex(currentIndex + 1);
         setUserAnswer('');
         setSelectedOption(null);
         setFeedback(null);
       }
     },
-    [currentQuestion, currentIndex, questions, missedQuestions, reviewStartIndex, sets, setId, updateSet],
+    [currentQuestion, currentIndex, questions, missedQuestions, reviewStartIndex, setId],
   );
 
   const handleWrittenSubmit = useCallback(
@@ -247,7 +252,8 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
             </label>
             <div className="flex items-center gap-3">
               <button
-                onClick={() => setQuestionCount((c) => Math.max(1, c - 1))}
+                onClick={() => setQuestionCount(questionCount - 1)}
+                aria-label="Fewer questions"
                 className="w-8 h-8 rounded-lg text-lg font-bold cursor-pointer"
                 style={{ background: 'var(--color-muted)', color: 'var(--color-text)', border: 'none', borderRadius: 'var(--radius-md)' }}
               >
@@ -256,13 +262,17 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
               <input
                 type="number"
                 min={1}
-                value={questionCount}
-                onChange={(e) => setQuestionCount(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                max={maxCount}
+                value={countText}
+                onChange={(e) => setCountText(e.target.value)}
+                onBlur={() => setCountText(String(questionCount))}
+                aria-label="Number of questions"
                 className="w-20 px-3 py-2 rounded-lg text-sm text-center outline-none"
                 style={{ background: 'var(--color-muted)', color: 'var(--color-text)', border: '2px solid var(--color-border)', borderRadius: 'var(--radius-md)' }}
               />
               <button
-                onClick={() => setQuestionCount((c) => c + 1)}
+                onClick={() => setQuestionCount(questionCount + 1)}
+                aria-label="More questions"
                 className="w-8 h-8 rounded-lg text-lg font-bold cursor-pointer"
                 style={{ background: 'var(--color-muted)', color: 'var(--color-text)', border: 'none', borderRadius: 'var(--radius-md)' }}
               >
@@ -298,7 +308,7 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
             </div>
             {questionCount > cards.length && (
               <p className="text-xs mt-2" style={{ color: 'var(--color-text-tertiary)' }}>
-                Cards will repeat evenly — each card appears at least {Math.ceil(questionCount / cards.length)} times
+                Cards will repeat evenly — each card appears up to {Math.ceil(questionCount / cards.length)} times
               </p>
             )}
           </div>
@@ -308,6 +318,8 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
             className="w-full"
             onClick={() => {
               setQuestions(buildQuestions(cards, questionCount));
+              savedIndexRef.current = -1;
+              questionStartRef.current = Date.now();
               setCurrentIndex(0);
               setUserAnswer('');
               setSelectedOption(null);
@@ -465,6 +477,8 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
             <form onSubmit={handleWrittenSubmit}>
               <input
                 type="text"
+                dir="auto"
+                aria-label="Your answer"
                 value={userAnswer}
                 onChange={(e) => setUserAnswer(e.target.value)}
                 placeholder="Type your answer..."
@@ -573,6 +587,7 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               className="mt-4"
+              role="status"
             >
               {feedback === 'correct' ? (
                 <div className="p-3 rounded-xl" style={{ background: 'var(--color-success-light)' }}>
@@ -585,12 +600,12 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
                   <p className="font-semibold mb-1" style={{ color: 'var(--color-danger)' }}>
                     Incorrect
                   </p>
-                  <p className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
-                    Correct answer:{' '}
-                    <span className="font-medium" style={{ color: 'var(--color-text)' }}>
-                      {stripHtml(currentQuestion.correctAnswers[0])}
-                    </span>
-                  </p>
+                  <div className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
+                    Correct answer:
+                    <div className="font-medium" style={{ color: 'var(--color-text)' }}>
+                      <StudyContent html={currentQuestion.correctAnswers[0]} />
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -601,7 +616,7 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
                     <Button variant="outline" size="sm" className="flex-1 min-w-[5rem]" onClick={() => recordAndAdvance(3)}>
                       Hard
                     </Button>
-                    <Button variant="outline" size="sm" className="flex-1 min-w-[5rem]" onClick={() => recordAndAdvance(4)}>
+                    <Button autoFocus variant="outline" size="sm" className="flex-1 min-w-[5rem]" onClick={() => recordAndAdvance(4)}>
                       Medium
                     </Button>
                     <Button variant="primary" size="sm" className="flex-1 min-w-[5rem]" onClick={() => recordAndAdvance(5)}>
@@ -609,7 +624,7 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
                     </Button>
                   </>
                 ) : (
-                  <Button variant="primary" className="flex-1" onClick={() => recordAndAdvance(1)}>
+                  <Button autoFocus variant="primary" className="flex-1" onClick={() => recordAndAdvance(1)}>
                     Continue
                   </Button>
                 )}

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   DndContext,
@@ -13,8 +13,8 @@ import {
 import type { DragStartEvent, DragEndEvent, DragOverEvent } from '@dnd-kit/core';
 import type { Card } from '@/types';
 import { useNavigate } from 'react-router-dom';
-import { shuffleArray, normalizeAnswer, formatTime, fairRepeatCards } from '@/lib/utils';
-import { buildEquivalenceGroups } from '@/lib/equivalence';
+import { shuffleArray, normalizeAnswer, formatTime } from '@/lib/utils';
+import { markStudied } from '@/lib/spaced-repetition';
 import { Button } from '@/components/ui/Button';
 import StudyContent from '@/components/StudyContent';
 
@@ -27,20 +27,55 @@ interface MatchModeProps {
 interface Tile {
   id: string;
   cardId: string;
-  originalCardId: string;
   content: string;
   side: 'term' | 'definition';
   matched: boolean;
+}
+
+/** Key of a valid pair, from normalized sides. */
+function pairKey(term: string, definition: string): string {
+  return `${term}\u0000${definition}`;
+}
+
+/**
+ * Pick up to `count` cards that can always be fully matched. When cards share
+ * terms and definitions (A-X, A-Y, B-Y), a correct match can use up the only
+ * tile another card needs and leave the board unfinishable, so two cards that
+ * could be cross-matched that way are never dealt together.
+ */
+function dealCards(cards: Card[], count: number): { picked: Card[]; validPairs: Set<string> } {
+  const entries = cards.map((card) => ({
+    card,
+    term: normalizeAnswer(card.term),
+    def: normalizeAnswer(card.definition),
+  }));
+  const validPairs = new Set(entries.map((e) => pairKey(e.term, e.def)));
+  const picked: typeof entries = [];
+  for (const e of shuffleArray(entries)) {
+    if (picked.length >= count) break;
+    const conflicts = picked.some(
+      (o) =>
+        o.term !== e.term &&
+        o.def !== e.def &&
+        (validPairs.has(pairKey(e.term, o.def)) || validPairs.has(pairKey(o.term, e.def))),
+    );
+    if (!conflicts) picked.push(e);
+  }
+  return { picked: picked.map((e) => e.card), validPairs };
 }
 
 function DraggableDroppableTile({
   tile,
   isOver,
   activeDragId,
+  isSelected,
+  onSelect,
 }: {
   tile: Tile;
   isOver: boolean;
   activeDragId: string | null;
+  isSelected: boolean;
+  onSelect: (tileId: string) => void;
 }) {
   const { attributes, listeners, setNodeRef: setDragRef, isDragging } = useDraggable({ id: tile.id });
   const { setNodeRef: setDropRef } = useDroppable({ id: tile.id });
@@ -65,13 +100,22 @@ function DraggableDroppableTile({
   }
 
   const isBeingDragged = isDragging;
-  const isDropTarget = isOver && activeDragId !== tile.id;
+  const isDropTarget = (isOver && activeDragId !== tile.id) || isSelected;
 
   return (
     <motion.div
       ref={setRefs}
       {...listeners}
       {...attributes}
+      aria-roledescription={undefined}
+      aria-describedby={undefined}
+      aria-pressed={isSelected}
+      onClick={() => onSelect(tile.id)}
+      onKeyDown={(e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        if (!e.repeat) onSelect(tile.id);
+      }}
       layout
       whileTap={{ scale: 0.95 }}
       className="match-tile min-h-28 flex items-center justify-center p-3 rounded-xl cursor-grab active:cursor-grabbing touch-none break-words [overflow-wrap:anywhere] text-base transition-shadow"
@@ -101,11 +145,12 @@ function MatchMode({ cards, setId, exitUrl }: MatchModeProps) {
 
   // These are set when the game starts
   const [selectedCards, setSelectedCards] = useState<Card[]>([]);
-  const groups = useMemo(() => buildEquivalenceGroups(selectedCards), [selectedCards]);
+  const [validPairs, setValidPairs] = useState<Set<string>>(new Set());
 
   const [tiles, setTiles] = useState<Tile[]>([]);
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
   const [overId, setOverId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [matchedPairs, setMatchedPairs] = useState(0);
   const [mismatchFlash, setMismatchFlash] = useState(false);
   const [timer, setTimer] = useState(0);
@@ -125,14 +170,16 @@ function MatchMode({ cards, setId, exitUrl }: MatchModeProps) {
   const sensors = useSensors(pointerSensor, touchSensor);
 
   const startGame = useCallback(() => {
-    const picked = fairRepeatCards(cards, pairCount);
+    const { picked, validPairs: pairs } = dealCards(cards, pairCount);
+    setValidPairs(pairs);
     setSelectedCards(picked);
+    setSelectedId(null);
 
     const tilePairs: Tile[] = [];
     picked.forEach((card, i) => {
       const uid = `${card.id}-${i}`;
-      tilePairs.push({ id: `term-${uid}`, cardId: uid, originalCardId: card.id, content: card.term, side: 'term', matched: false });
-      tilePairs.push({ id: `def-${uid}`, cardId: uid, originalCardId: card.id, content: card.definition, side: 'definition', matched: false });
+      tilePairs.push({ id: `term-${uid}`, cardId: uid, content: card.term, side: 'term', matched: false });
+      tilePairs.push({ id: `def-${uid}`, cardId: uid, content: card.definition, side: 'definition', matched: false });
     });
     setTiles(shuffleArray(tilePairs));
     setMatchedPairs(0);
@@ -147,7 +194,10 @@ function MatchMode({ cards, setId, exitUrl }: MatchModeProps) {
   // Timer
   useEffect(() => {
     if (timerRunning && phase === 'playing') {
-      intervalRef.current = setInterval(() => setTimer((t) => t + 0.1), 100);
+      // Read the clock instead of counting ticks, which browsers slow down in
+      // background tabs.
+      const startedAt = Date.now();
+      intervalRef.current = setInterval(() => setTimer((Date.now() - startedAt) / 1000), 100);
     }
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current);
@@ -171,20 +221,17 @@ function MatchMode({ cards, setId, exitUrl }: MatchModeProps) {
       const termTile = tile1.side === 'term' ? tile1 : tile2;
       const defTile = tile1.side === 'definition' ? tile1 : tile2;
 
-      const termCard = selectedCards.find((c) => c.id === termTile.originalCardId);
-      if (!termCard) return false;
-
-      const normalizedDef = normalizeAnswer(defTile.content);
-      const key = normalizeAnswer(termCard.term);
-      const group = groups.get(key) ?? [termCard];
-      return group.some((c) => normalizeAnswer(c.definition) === normalizedDef);
+      return validPairs.has(
+        pairKey(normalizeAnswer(termTile.content), normalizeAnswer(defTile.content)),
+      );
     },
-    [selectedCards, groups],
+    [validPairs],
   );
 
   const handleDragStart = useCallback(
     (event: DragStartEvent) => {
       setActiveDragId(event.active.id as string);
+      setSelectedId(null);
       if (!timerRunning) setTimerRunning(true);
     },
     [timerRunning],
@@ -194,16 +241,10 @@ function MatchMode({ cards, setId, exitUrl }: MatchModeProps) {
     setOverId(event.over ? String(event.over.id) : null);
   }, []);
 
-  const handleDragEnd = useCallback(
-    (event: DragEndEvent) => {
-      const { active, over } = event;
-      setActiveDragId(null);
-      setOverId(null);
-
-      if (!over || active.id === over.id) return;
-
-      const draggedTile = tiles.find((t) => t.id === active.id);
-      const droppedOnTile = tiles.find((t) => t.id === over.id);
+  const attemptMatch = useCallback(
+    (firstId: string, secondId: string) => {
+      const draggedTile = tiles.find((t) => t.id === firstId);
+      const droppedOnTile = tiles.find((t) => t.id === secondId);
       if (!draggedTile || !droppedOnTile || draggedTile.matched || droppedOnTile.matched) return;
 
       if (isMatch(draggedTile, droppedOnTile)) {
@@ -217,6 +258,7 @@ function MatchMode({ cards, setId, exitUrl }: MatchModeProps) {
         if (newMatched >= selectedCards.length) {
           setTimerRunning(false);
           setPhase('complete');
+          markStudied(setId);
         }
       } else {
         setMismatchFlash(true);
@@ -224,7 +266,37 @@ function MatchMode({ cards, setId, exitUrl }: MatchModeProps) {
         mismatchTimeoutRef.current = setTimeout(() => setMismatchFlash(false), 600);
       }
     },
-    [tiles, isMatch, matchedPairs, selectedCards.length],
+    [tiles, isMatch, matchedPairs, selectedCards.length, setId],
+  );
+
+  const handleDragEnd = useCallback(
+    (event: DragEndEvent) => {
+      const { active, over } = event;
+      setActiveDragId(null);
+      setOverId(null);
+      if (!over || active.id === over.id) return;
+      attemptMatch(String(active.id), String(over.id));
+    },
+    [attemptMatch],
+  );
+
+  const handleDragCancel = useCallback(() => {
+    setActiveDragId(null);
+    setOverId(null);
+  }, []);
+
+  // Tap, click or Enter: pick one tile, then the tile it belongs to.
+  const handleSelect = useCallback(
+    (tileId: string) => {
+      if (!timerRunning) setTimerRunning(true);
+      if (selectedId === null) {
+        setSelectedId(tileId);
+        return;
+      }
+      setSelectedId(null);
+      if (selectedId !== tileId) attemptMatch(selectedId, tileId);
+    },
+    [timerRunning, selectedId, attemptMatch],
   );
 
   const activeTile = tiles.find((t) => t.id === activeDragId);
@@ -252,6 +324,7 @@ function MatchMode({ cards, setId, exitUrl }: MatchModeProps) {
             <div className="flex items-center gap-4 justify-center">
               <button
                 onClick={() => setPairCount((c) => Math.max(2, c - 1))}
+                aria-label="Fewer pairs"
                 className="w-10 h-10 rounded-lg text-xl font-bold cursor-pointer"
                 style={{
                   background: 'var(--color-muted)',
@@ -268,6 +341,7 @@ function MatchMode({ cards, setId, exitUrl }: MatchModeProps) {
               <button
                 onClick={() => setPairCount((c) => Math.min(maxPairs, c + 1))}
                 disabled={pairCount >= maxPairs}
+                aria-label="More pairs"
                 className="w-10 h-10 rounded-lg text-xl font-bold cursor-pointer disabled:cursor-not-allowed"
                 style={{
                   background: 'var(--color-muted)',
@@ -350,6 +424,7 @@ function MatchMode({ cards, setId, exitUrl }: MatchModeProps) {
         onDragStart={handleDragStart}
         onDragOver={handleDragOver}
         onDragEnd={handleDragEnd}
+        onDragCancel={handleDragCancel}
       >
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
           <AnimatePresence>
@@ -359,6 +434,8 @@ function MatchMode({ cards, setId, exitUrl }: MatchModeProps) {
                 tile={tile}
                 isOver={overId === tile.id}
                 activeDragId={activeDragId}
+                isSelected={selectedId === tile.id}
+                onSelect={handleSelect}
               />
             ))}
           </AnimatePresence>
@@ -387,6 +464,7 @@ function MatchMode({ cards, setId, exitUrl }: MatchModeProps) {
             initial={{ opacity: 0, y: 10 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0 }}
+            role="status"
             className="fixed bottom-8 left-1/2 -translate-x-1/2 px-4 py-2 rounded-lg text-sm font-medium"
             style={{ background: 'var(--color-danger)', color: '#ffffff' }}
           >

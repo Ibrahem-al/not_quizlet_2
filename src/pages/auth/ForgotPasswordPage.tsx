@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { useToastStore } from '@/stores/useToastStore';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { authErrorMessage } from './authErrors';
 
 export default function ForgotPasswordPage() {
   const [email, setEmail] = useState('');
@@ -28,26 +29,12 @@ export default function ForgotPasswordPage() {
     setLoading(true);
 
     try {
-      // Check rate limiting if RPC is available
-      try {
-        const { data: rateLimitData } = await supabase.rpc('check_password_reset_rate_limit', {
-          p_email: email,
-        });
-        if (rateLimitData?.limited) {
-          setError('Too many reset requests. Please try again later.');
-          setLoading(false);
-          return;
-        }
-      } catch {
-        // RPC not available, skip rate limiting check
-      }
-
       const { error: resetError } = await supabase.auth.resetPasswordForEmail(email, {
         redirectTo: `${window.location.origin}/reset-password`,
       });
 
       if (resetError) {
-        setError(resetError.message);
+        setError(authErrorMessage(resetError));
         return;
       }
 

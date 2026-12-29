@@ -1,10 +1,10 @@
-import { useEditor, EditorContent } from '@tiptap/react';
+import { useEditor, useEditorState, EditorContent, type Editor } from '@tiptap/react';
 import { BubbleMenu } from '@tiptap/react/menus';
 import StarterKit from '@tiptap/starter-kit';
 import Image from '@tiptap/extension-image';
 import Highlight from '@tiptap/extension-highlight';
 import Placeholder from '@tiptap/extension-placeholder';
-import { useCallback, useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import {
   Bold,
   Italic,
@@ -16,7 +16,8 @@ import {
 } from 'lucide-react';
 import { isStorageImageUploadsEnabled } from '@/lib/featureFlags';
 import { uploadCardImage, type CardImageStorageContext } from '@/lib/storageImages';
-import { compressImage, cn } from '@/lib/utils';
+import { useToastStore } from '@/stores/useToastStore';
+import { compressImage, cn, parseInertHtml } from '@/lib/utils';
 
 interface TipTapEditorProps {
   content: string;
@@ -24,6 +25,38 @@ interface TipTapEditorProps {
   placeholder?: string;
   className?: string;
   imageUploadContext?: CardImageStorageContext;
+  /** Put the cursor in this editor when it opens. */
+  autoFocus?: boolean;
+  /** Receives an image that finished uploading after this editor closed. */
+  onLateImage?: (imageHtml: string) => void;
+}
+
+interface DocRange {
+  from: number;
+  to: number;
+}
+
+const PASTEABLE_IMAGE_SRC = /^(https?:|data:image\/)/i;
+
+/** Word and some sites paste images that point at local files, which would
+ *  only ever show as broken pictures. */
+function dropUnusableImages(html: string): string {
+  if (!/<img\b/i.test(html)) return html;
+  const root = parseInertHtml(html);
+  root.querySelectorAll('img').forEach((img) => {
+    if (!PASTEABLE_IMAGE_SRC.test(img.getAttribute('src') ?? '')) img.remove();
+  });
+  return root.innerHTML;
+}
+
+function hasReadableText(html: string): boolean {
+  const root = parseInertHtml(html);
+  root.querySelectorAll('style, script, title').forEach((el) => el.remove());
+  return Boolean(root.textContent?.trim());
+}
+
+function imageFilesFrom(data: DataTransfer | null): File[] {
+  return Array.from(data?.files ?? []).filter((f) => f.type.startsWith('image/'));
 }
 
 export function TipTapEditor({
@@ -32,7 +65,14 @@ export function TipTapEditor({
   placeholder = 'Type here...',
   className,
   imageUploadContext,
+  autoFocus = false,
+  onLateImage,
 }: TipTapEditorProps) {
+  // What the parent and the editor last agreed on, plus edits already sent to
+  // the parent that have not come back as `content` yet.
+  const syncedHtml = useRef(content);
+  const sentHtml = useRef<string[]>([]);
+
   const editor = useEditor({
     extensions: [
       StarterKit.configure({}),
@@ -46,88 +86,129 @@ export function TipTapEditor({
       }),
     ],
     content,
+    autofocus: autoFocus ? 'end' : false,
     onUpdate: ({ editor: e }) => {
-      onUpdate(e.getHTML());
+      const html = e.getHTML();
+      sentHtml.current.push(html);
+      onUpdate(html);
     },
     editorProps: {
+      transformPastedHTML: dropUnusableImages,
       handlePaste: (view, event) => {
-        const items = event.clipboardData?.items;
-        if (!items) return false;
+        const files = imageFilesFrom(event.clipboardData);
+        if (files.length === 0) return false;
+        // Word and Excel put a picture of the copied text on the clipboard too.
+        // Only take the picture when there is no real text to paste.
+        if (hasReadableText(event.clipboardData?.getData('text/html') ?? '')) return false;
 
-        for (const item of items) {
-          if (item.type.startsWith('image/')) {
-            event.preventDefault();
-            const file = item.getAsFile();
-            if (file) {
-              void handleImageInsert(file, view);
-            }
-            return true;
-          }
-        }
-        return false;
+        event.preventDefault();
+        const { from, to } = view.state.selection;
+        void insertImages(files, { from, to });
+        return true;
       },
-      handleDrop: (view, event) => {
-        const files = event.dataTransfer?.files;
-        if (!files?.length) return false;
+      handleDrop: (view, event, _slice, moved) => {
+        // Dragging a picture that is already in the card also carries a file.
+        if (moved || view.dragging) return false;
+        const files = imageFilesFrom(event.dataTransfer);
+        if (files.length === 0) return false;
 
-        const file = files[0];
-        if (file.type.startsWith('image/')) {
-          event.preventDefault();
-          void handleImageInsert(file, view);
-          return true;
-        }
-        return false;
+        event.preventDefault();
+        const pos =
+          view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos ??
+          view.state.selection.to;
+        void insertImages(files, { from: pos, to: pos });
+        return true;
       },
     },
   });
 
-  const handleImageInsert = useCallback(
-    async (file: File | Blob, view?: unknown) => {
-      try {
-        let imageSrc: string;
+  // Preparing an image takes a moment, so `range` is mapped through any typing
+  // that happens meanwhile instead of using wherever the cursor ends up.
+  async function insertImages(files: File[], range: DocRange) {
+    if (!editor) return;
+    const target = editor;
+    let { from, to } = range;
+    const track = ({ transaction }: { transaction: Editor['state']['tr'] }) => {
+      from = transaction.mapping.map(from, 1);
+      to = Math.max(from, transaction.mapping.map(to, -1));
+    };
+    target.on('transaction', track);
 
-        if (imageUploadContext && isStorageImageUploadsEnabled()) {
-          try {
-            imageSrc = await uploadCardImage(file, imageUploadContext);
-          } catch {
-            imageSrc = await compressImage(file);
-          }
-        } else {
-          imageSrc = await compressImage(file);
+    try {
+      for (const file of files) {
+        let src: string;
+        try {
+          src = await prepareImage(file, imageUploadContext);
+        } catch {
+          useToastStore
+            .getState()
+            .addToast('error', 'That image could not be added. Try a JPG or PNG file.');
+          continue;
         }
 
-        if (editor) {
-          editor.chain().focus().setImage({ src: imageSrc }).run();
+        if (target.isDestroyed) {
+          onLateImage?.(`<p><img src="${src}"></p>`);
+          continue;
         }
-      } catch {
-        // silently fail image insert
+        const { state, view } = target;
+        view.dispatch(
+          state.tr.replaceRangeWith(from, to, state.schema.nodes.image.create({ src })),
+        );
+        // The mapping collapses the replaced range, so the next image follows.
       }
-      void view; // unused but required by handler signature
-    },
-    [editor, imageUploadContext],
-  );
+    } finally {
+      target.off('transaction', track);
+    }
+  }
 
-  const handleImageUpload = useCallback(() => {
+  const handleImageUpload = () => {
+    if (!editor) return;
+    // Insert after the selection: replacing it would delete the selected words.
+    const { to } = editor.state.selection;
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = 'image/*';
     input.onchange = () => {
-      const file = input.files?.[0];
-      if (file) {
-        void handleImageInsert(file);
-      }
+      if (!input.files?.length || editor.isDestroyed) return;
+      editor.commands.focus();
+      void insertImages(Array.from(input.files), { from: to, to });
     };
     input.click();
-  }, [handleImageInsert]);
+  };
 
-  // Sync content if it changes externally
+  // Take in changes made outside this editor. Text this editor sent up can come
+  // back a keystroke late, and writing that back would drop the newer typing.
   useEffect(() => {
-    if (editor && content !== editor.getHTML()) {
-      editor.commands.setContent(content, { emitUpdate: false });
+    if (content === sentHtml.current.at(-1)) sentHtml.current = [];
+    if (!editor || content === syncedHtml.current) return;
+    syncedHtml.current = content;
+
+    const echo = sentHtml.current.lastIndexOf(content);
+    if (echo !== -1) {
+      sentHtml.current.splice(0, echo + 1);
+      return;
     }
-    // Only run when content prop changes, not on every editor update
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [content]);
+    sentHtml.current = [];
+    if (content === editor.getHTML()) return;
+
+    const { from, to } = editor.state.selection;
+    editor.commands.setContent(content, { emitUpdate: false });
+    const max = editor.state.doc.content.size;
+    editor.commands.setTextSelection({ from: Math.min(from, max), to: Math.min(to, max) });
+  });
+
+  // The editor does not re-render React on its own, so the toolbar subscribes.
+  const toolbar = useEditorState({
+    editor,
+    selector: ({ editor: e }) => ({
+      bold: e?.isActive('bold') ?? false,
+      italic: e?.isActive('italic') ?? false,
+      strike: e?.isActive('strike') ?? false,
+      highlight: e?.isActive('highlight') ?? false,
+      canUndo: e?.can().undo() ?? false,
+      canRedo: e?.can().redo() ?? false,
+    }),
+  });
 
   if (!editor) return null;
 
@@ -144,28 +225,28 @@ export function TipTapEditor({
       >
         <ToolbarButton
           onClick={() => editor.chain().focus().toggleBold().run()}
-          active={editor.isActive('bold')}
+          active={toolbar?.bold}
           title="Bold"
         >
           <Bold size={16} />
         </ToolbarButton>
         <ToolbarButton
           onClick={() => editor.chain().focus().toggleItalic().run()}
-          active={editor.isActive('italic')}
+          active={toolbar?.italic}
           title="Italic"
         >
           <Italic size={16} />
         </ToolbarButton>
         <ToolbarButton
           onClick={() => editor.chain().focus().toggleStrike().run()}
-          active={editor.isActive('strike')}
+          active={toolbar?.strike}
           title="Strikethrough"
         >
           <Strikethrough size={16} />
         </ToolbarButton>
         <ToolbarButton
           onClick={() => editor.chain().focus().toggleHighlight().run()}
-          active={editor.isActive('highlight')}
+          active={toolbar?.highlight}
           title="Highlight"
         >
           <Highlighter size={16} />
@@ -183,19 +264,32 @@ export function TipTapEditor({
         />
         <ToolbarButton
           onClick={() => editor.chain().focus().undo().run()}
-          disabled={!editor.can().undo()}
+          disabled={!toolbar?.canUndo}
           title="Undo"
         >
           <Undo2 size={16} />
         </ToolbarButton>
         <ToolbarButton
           onClick={() => editor.chain().focus().redo().run()}
-          disabled={!editor.can().redo()}
+          disabled={!toolbar?.canRedo}
           title="Redo"
         >
           <Redo2 size={16} />
         </ToolbarButton>
       </BubbleMenu>
+
+      {/* The bubble menu needs selected text, so an empty side gets its own
+          picture button, on the row of the Term/Definition label. */}
+      <button
+        type="button"
+        onClick={handleImageUpload}
+        title="Insert image"
+        aria-label="Insert image"
+        className="absolute right-0 -top-6 flex items-center justify-center w-6 h-6 rounded cursor-pointer"
+        style={{ background: 'transparent', border: 'none', color: 'var(--color-text-tertiary)' }}
+      >
+        <ImagePlus size={14} />
+      </button>
 
       <EditorContent
         editor={editor}
@@ -207,6 +301,17 @@ export function TipTapEditor({
       />
     </div>
   );
+}
+
+async function prepareImage(file: File, context?: CardImageStorageContext): Promise<string> {
+  if (context && isStorageImageUploadsEnabled()) {
+    try {
+      return await uploadCardImage(file, context);
+    } catch {
+      // Offline or upload refused: keep the image inside the card instead.
+    }
+  }
+  return compressImage(file);
 }
 
 function ToolbarButton({

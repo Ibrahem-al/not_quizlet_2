@@ -13,8 +13,12 @@ interface ThemeStore {
 function getInitialTheme(): Theme {
   if (typeof window === 'undefined') return 'light';
 
-  const stored = localStorage.getItem(STORAGE_KEY);
-  if (stored === 'dark' || stored === 'light') return stored;
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY);
+    if (stored === 'dark' || stored === 'light') return stored;
+  } catch {
+    // storage blocked: follow the system setting
+  }
 
   return window.matchMedia('(prefers-color-scheme: dark)').matches
     ? 'dark'
@@ -28,7 +32,16 @@ function applyTheme(theme: Theme): void {
   } else {
     root.classList.remove('dark');
   }
-  localStorage.setItem(STORAGE_KEY, theme);
+}
+
+/** Only a choice the user made is stored, so everyone else keeps following
+ *  their system setting. */
+function saveTheme(theme: Theme): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, theme);
+  } catch {
+    // storage blocked: the choice still applies until the page is closed
+  }
 }
 
 export const useThemeStore = create<ThemeStore>((set, get) => {
@@ -44,11 +57,13 @@ export const useThemeStore = create<ThemeStore>((set, get) => {
     toggleTheme: () => {
       const next: Theme = get().theme === 'light' ? 'dark' : 'light';
       applyTheme(next);
+      saveTheme(next);
       set({ theme: next });
     },
 
     setTheme: (theme: Theme) => {
       applyTheme(theme);
+      saveTheme(theme);
       set({ theme });
     },
   };

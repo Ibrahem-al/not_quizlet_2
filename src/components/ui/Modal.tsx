@@ -12,6 +12,10 @@ interface ModalProps {
   size?: 'sm' | 'md' | 'lg';
 }
 
+// Open dialogs, oldest first. Keys go to the top one only, and the page scrolls
+// again once the last one closes.
+const openPanels: object[] = [];
+
 const sizeClasses: Record<string, string> = {
   sm: 'max-w-sm',
   md: 'max-w-lg',
@@ -30,7 +34,19 @@ export function Modal({
   const panelRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (!isOpen) return;
+    openPanels.push(panelRef);
+    document.body.style.overflow = 'hidden';
+    return () => {
+      openPanels.splice(openPanels.indexOf(panelRef), 1);
+      if (openPanels.length === 0) document.body.style.overflow = '';
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
     function handleKeyDown(e: KeyboardEvent) {
+      if (openPanels.at(-1) !== panelRef) return;
       if (e.key === 'Escape') onClose();
       // Keep Tab inside the dialog — aria-modal tells AT the background is
       // unreachable, so the keyboard must match that contract.
@@ -39,7 +55,7 @@ export function Modal({
           panelRef.current.querySelectorAll<HTMLElement>(
             'input, textarea, select, button, [href], [tabindex]:not([tabindex="-1"])',
           ),
-        ).filter((el) => !el.hasAttribute('disabled'));
+        ).filter((el) => !el.hasAttribute('disabled') && el.getClientRects().length > 0);
         if (focusables.length === 0) return;
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
@@ -53,14 +69,8 @@ export function Modal({
         }
       }
     }
-    if (isOpen) {
-      document.addEventListener('keydown', handleKeyDown);
-      document.body.style.overflow = 'hidden';
-    }
-    return () => {
-      document.removeEventListener('keydown', handleKeyDown);
-      document.body.style.overflow = '';
-    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
   // Move focus into the dialog on open and return it on close so keyboard

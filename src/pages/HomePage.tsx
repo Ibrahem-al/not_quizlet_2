@@ -10,6 +10,7 @@ import { Input } from '@/components/ui/Input';
 import { Spinner } from '@/components/ui/Spinner';
 import SetCard from '@/components/SetCard';
 import FolderSidebar from '@/components/FolderSidebar';
+import LibraryCare from '@/components/LibraryCare';
 import type { StudySet } from '@/types';
 
 function HomePage() {
@@ -225,6 +226,8 @@ function HomePage() {
               </button>
             </div>
           )}
+
+          <LibraryCare sets={sets} />
 
           {/* Set grid or empty state */}
           {filteredSets.length > 0 ? (

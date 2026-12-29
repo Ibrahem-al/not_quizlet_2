@@ -8,11 +8,13 @@ interface StudyContentProps {
 }
 
 function StudyContentInner({ html, className }: StudyContentProps) {
-  const safeHtml = useMemo(() => sanitizeHtml(html), [html]);
+  // One object per text: React rewrites the HTML when it gets a new object.
+  const safeHtml = useMemo(() => ({ __html: sanitizeHtml(html) }), [html]);
   return (
     <div
+      dir="auto"
       className={cn('study-content', className)}
-      dangerouslySetInnerHTML={{ __html: safeHtml }}
+      dangerouslySetInnerHTML={safeHtml}
     />
   );
 }

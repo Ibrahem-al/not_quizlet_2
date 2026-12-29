@@ -1,9 +1,8 @@
 import type { Card, QuestionType, AnswerDirection } from '@/types';
-import { shuffleArray, normalizeAnswer } from '@/lib/utils';
+import { shuffleArray, normalizeAnswer, hasTextContent } from '@/lib/utils';
 import {
   getEquivalentAnswers,
   getWrongOptionPool,
-  getWrongTermPool,
   gradeWrittenAnswer,
 } from '@/lib/equivalence';
 
@@ -30,26 +29,33 @@ export function buildGameQuestion(
     direction === 'def-to-term' || (direction === 'both' && questionIndex % 2 === 1);
 
   const promptHtml = isReverse ? card.definition : card.term;
-  const correctAnswers = isReverse ? [card.term] : getEquivalentAnswers(card, 'definition', groups);
-  const wrongPool = () =>
-    isReverse ? getWrongTermPool(card, cards, groups) : getWrongOptionPool(card, cards, groups);
+  const answerSide = isReverse ? 'term' : 'definition';
+  const correct = card[answerSide];
+  const correctAnswers = getEquivalentAnswers(card, answerSide, groups);
+  const wrongPool = () => getWrongOptionPool(card, cards, groups, answerSide);
+  // An image can't be typed, so those cards never get a written question.
+  const canType = hasTextContent(correct);
+  if (type === 'written' && !canType) type = 'multiple-choice';
 
   if (type === 'multiple-choice') {
     const wrongs = shuffleArray(wrongPool()).slice(0, 3);
-    if (wrongs.length < 1) return { card, type: 'written', promptHtml, correctAnswers };
-    const correct = isReverse ? card.term : card.definition;
-    return {
-      card,
-      type: 'multiple-choice',
-      promptHtml,
-      correctAnswers,
-      options: shuffleArray([correct, ...wrongs]),
-    };
+    if (wrongs.length < 1) {
+      if (canType) return { card, type: 'written', promptHtml, correctAnswers };
+      type = 'true-false';
+    } else {
+      return {
+        card,
+        type: 'multiple-choice',
+        promptHtml,
+        correctAnswers,
+        options: shuffleArray([correct, ...wrongs]),
+      };
+    }
   }
 
   if (type === 'true-false') {
     const isCorrect = Math.random() > 0.5;
-    let shown = isReverse ? card.term : card.definition;
+    let shown = correct;
     if (!isCorrect) {
       const pool = wrongPool();
       if (pool.length > 0) shown = shuffleArray(pool)[0];

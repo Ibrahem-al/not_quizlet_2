@@ -1,11 +1,10 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import type { Card, QuestionType, AnswerDirection, TestConfig } from '@/types';
 import { useNavigate } from 'react-router-dom';
-import { recordReview } from '@/lib/spaced-repetition';
-import { useSetStore } from '@/stores/useSetStore';
+import { saveReview } from '@/lib/spaced-repetition';
 import { useFilterStore } from '@/stores/useFilterStore';
-import { shuffleArray, stripHtml, normalizeAnswer, fairRepeatCards } from '@/lib/utils';
+import { shuffleArray, normalizeAnswer, fairRepeatCards, hasTextContent } from '@/lib/utils';
 import {
   buildEquivalenceGroups,
   getEquivalentAnswers,
@@ -40,13 +39,7 @@ function buildTestQuestions(
 ): TestQuestion[] {
   const groups = buildEquivalenceGroups(cards);
 
-  let selectedCards = fairRepeatCards(cards, config.questionCount);
-  if (config.direction === 'both') {
-    // Duplicate and alternate direction
-    const half1 = selectedCards.slice(0, Math.ceil(selectedCards.length / 2));
-    const half2 = selectedCards.slice(Math.ceil(selectedCards.length / 2));
-    selectedCards = [...half1, ...half2];
-  }
+  const selectedCards = fairRepeatCards(cards, config.questionCount);
 
   const questions: TestQuestion[] = [];
   const enabledTypes = config.questionTypes;
@@ -54,7 +47,7 @@ function buildTestQuestions(
   for (let i = 0; i < selectedCards.length; i++) {
     const card = selectedCards[i];
     const typeIndex = i % enabledTypes.length;
-    const type = enabledTypes[typeIndex];
+    let type = enabledTypes[typeIndex];
 
     // Determine direction for this question
     const isReverse =
@@ -62,39 +55,40 @@ function buildTestQuestions(
       (config.direction === 'both' && i >= Math.ceil(selectedCards.length / 2));
 
     const promptHtml = isReverse ? card.definition : card.term;
-    const correctAnswers = isReverse
-      ? [card.term]
-      : getEquivalentAnswers(card, 'definition', groups);
+    const answerSide = isReverse ? 'term' : 'definition';
+    const correctAnswers = getEquivalentAnswers(card, answerSide, groups);
+
+    // An image can't be typed, so those cards never get a written question.
+    const canType = hasTextContent(card[answerSide]);
+    if (type === 'written' && !canType) type = 'multiple-choice';
+    if (
+      type === 'multiple-choice' &&
+      !canType &&
+      getWrongOptionPool(card, cards, groups, answerSide).length < 1
+    ) {
+      type = 'true-false';
+    }
 
     if (type === 'multiple-choice') {
       if (config.multiAnswerMC) {
         // Multi-answer MC: pick 2-3 correct answers from equivalents
-        const answerSide = isReverse ? 'term' : 'definition';
-        const allCorrect = isReverse ? [card.term] : getEquivalentAnswers(card, 'definition', groups);
-        const correctSet = new Set(allCorrect.map(normalizeAnswer));
-        const wrongPool = getWrongOptionPool(card, cards, groups, answerSide).filter(
-          (opt) => !correctSet.has(normalizeAnswer(opt)),
-        );
-        const wrongs = shuffleArray(wrongPool).slice(0, Math.max(1, 4 - allCorrect.length));
-        const multiCorrect = allCorrect.slice(0, Math.min(3, allCorrect.length));
+        const wrongPool = getWrongOptionPool(card, cards, groups, answerSide);
+        const multiCorrect = correctAnswers.slice(0, 3);
+        const wrongs = shuffleArray(wrongPool).slice(0, 4 - multiCorrect.length);
         const multiOptions = shuffleArray([...multiCorrect, ...wrongs]);
         questions.push({
           card,
           type: 'multiple-choice',
           promptHtml,
-          correctAnswers: allCorrect,
+          correctAnswers,
           multiOptions,
           multiCorrect,
         });
       } else {
-        // M6: draw distractors from the side being answered, and never let a
-        // distractor equal (or duplicate) the correct answer.
-        const answerSide = isReverse ? 'term' : 'definition';
-        const correctDef = isReverse ? card.term : card.definition;
-        const correctSet = new Set(correctAnswers.map(normalizeAnswer));
-        const wrongPool = getWrongOptionPool(card, cards, groups, answerSide).filter(
-          (opt) => !correctSet.has(normalizeAnswer(opt)),
-        );
+        // M6: draw distractors from the side being answered; the pool never
+        // holds anything that would be accepted as correct.
+        const correctDef = card[answerSide];
+        const wrongPool = getWrongOptionPool(card, cards, groups, answerSide);
         const wrongs = shuffleArray(wrongPool).slice(0, 3);
         if (wrongs.length < 1) {
           // Fall back to written
@@ -107,14 +101,10 @@ function buildTestQuestions(
     } else if (type === 'true-false') {
       // M6: the "false" candidate comes from the answer side, excluding the
       // correct answer(s), so a False statement can never actually be true.
-      const answerSide = isReverse ? 'term' : 'definition';
       const isCorrect = Math.random() > 0.5;
-      let shownDef = isReverse ? card.term : card.definition;
+      let shownDef = card[answerSide];
       if (!isCorrect) {
-        const correctSet = new Set(correctAnswers.map(normalizeAnswer));
-        const wrongPool = getWrongOptionPool(card, cards, groups, answerSide).filter(
-          (opt) => !correctSet.has(normalizeAnswer(opt)),
-        );
+        const wrongPool = getWrongOptionPool(card, cards, groups, answerSide);
         if (wrongPool.length > 0) {
           shownDef = shuffleArray(wrongPool)[0];
         }
@@ -168,8 +158,9 @@ function ConfigScreen({
     );
   };
 
+  const maxCount = Math.max(500, cardCount);
   const effectiveCount = customCount
-    ? Math.max(1, parseInt(customCount, 10) || 1)
+    ? Math.min(maxCount, Math.max(1, parseInt(customCount, 10) || 1))
     : questionCount;
 
   return (
@@ -265,6 +256,8 @@ function ConfigScreen({
             <input
               type="number"
               min={1}
+              max={maxCount}
+              aria-label="Custom number of questions"
               value={customCount}
               onChange={(e) => setCustomCount(e.target.value)}
               placeholder="Custom"
@@ -279,7 +272,7 @@ function ConfigScreen({
           </div>
           {effectiveCount > cardCount && (
             <p className="text-xs mt-2" style={{ color: 'var(--color-text-tertiary)' }}>
-              Cards will repeat evenly — each card appears at least {Math.ceil(effectiveCount / cardCount)} times
+              Cards will repeat evenly — each card appears up to {Math.ceil(effectiveCount / cardCount)} times
             </p>
           )}
         </div>
@@ -409,9 +402,12 @@ function ResultsScreen({
   const total = questions.length;
   const percentage = total > 0 ? Math.round((correctCount / total) * 100) : 0;
 
-  const missedCards = questions
-    .filter((_, i) => answers[i] !== true)
-    .map((q) => q.card);
+  // A card can be asked several times in one test; list it once.
+  const missedCards = [
+    ...new Map(
+      questions.filter((_, i) => answers[i] !== true).map((q) => [q.card.id, q.card]),
+    ).values(),
+  ];
 
   // SVG circle animation
   const radius = 60;
@@ -526,12 +522,12 @@ function ResultsScreen({
                       className="font-medium"
                       style={{ color: 'var(--color-text)' }}
                     >
-                      {stripHtml(card.term)}
+                      <StudyContent html={card.term} />
                     </div>
                   </div>
                   <div className="flex-1 min-w-0 break-words">
                     <div style={{ color: 'var(--color-text-secondary)' }}>
-                      {stripHtml(card.definition)}
+                      <StudyContent html={card.definition} />
                     </div>
                   </div>
                 </div>
@@ -565,8 +561,6 @@ function ResultsScreen({
 function TestMode({ cards, setId, exitUrl }: TestModeProps) {
   const navigate = useNavigate();
   const exitTo = exitUrl ?? `/sets/${setId}`;
-  const updateSet = useSetStore((s) => s.updateSet);
-  const sets = useSetStore((s) => s.sets);
 
   const [phase, setPhase] = useState<Phase>('config');
   const [, setConfig] = useState<TestConfig | null>(null);
@@ -581,6 +575,7 @@ function TestMode({ cards, setId, exitUrl }: TestModeProps) {
   const [feedback, setFeedback] = useState<'correct' | 'wrong' | null>(null);
 
   const currentQuestion = questions[currentIndex];
+  const questionStartRef = useRef(0);
 
   const resetQuestionState = () => {
     setUserAnswer('');
@@ -597,6 +592,7 @@ function TestMode({ cards, setId, exitUrl }: TestModeProps) {
       setAnswers(new Array(q.length).fill(null));
       setCurrentIndex(0);
       resetQuestionState();
+      questionStartRef.current = Date.now();
       setPhase('test');
     },
     [cards],
@@ -611,25 +607,26 @@ function TestMode({ cards, setId, exitUrl }: TestModeProps) {
       });
 
       // Fire-and-forget SR
-      const quality = isCorrect ? 4 : 1;
-      const studySet = sets.find((s) => s.id === setId);
-      if (studySet && currentQuestion) {
-        const updatedCard = recordReview(currentQuestion.card, quality, 'test');
-        const updatedCards = studySet.cards.map((c) =>
-          c.id === updatedCard.id ? updatedCard : c,
-        );
-        updateSet({ ...studySet, cards: updatedCards, updatedAt: Date.now() }, { background: true });
-      }
+      saveReview(
+        setId,
+        currentQuestion.card.id,
+        isCorrect ? 4 : 1,
+        'test',
+        Date.now() - questionStartRef.current,
+      );
     },
-    [currentIndex, currentQuestion, sets, setId, updateSet],
+    [currentIndex, currentQuestion, setId],
   );
 
   const advance = useCallback(() => {
     if (currentIndex + 1 >= questions.length) {
       setPhase('results');
     } else {
-      setCurrentIndex((prev) => prev + 1);
+      // Set from the clicked question, not `prev + 1`: a double click lands on
+      // the old button while it animates out and must not skip a question.
+      setCurrentIndex(currentIndex + 1);
       resetQuestionState();
+      questionStartRef.current = Date.now();
     }
   }, [currentIndex, questions.length]);
 
@@ -800,6 +797,8 @@ function TestMode({ cards, setId, exitUrl }: TestModeProps) {
             <form onSubmit={checkWritten}>
               <input
                 type="text"
+                dir="auto"
+                aria-label="Your answer"
                 value={userAnswer}
                 onChange={(e) => setUserAnswer(e.target.value)}
                 placeholder="Type your answer..."
@@ -897,6 +896,7 @@ function TestMode({ cards, setId, exitUrl }: TestModeProps) {
                       key={i}
                       onClick={() => toggleMulti(option)}
                       disabled={feedback !== null}
+                      aria-pressed={isChecked}
                       whileTap={feedback ? undefined : { scale: 0.98 }}
                       className="w-full text-left p-4 rounded-xl cursor-pointer flex items-center gap-3"
                       style={{
@@ -980,6 +980,7 @@ function TestMode({ cards, setId, exitUrl }: TestModeProps) {
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               className="mt-4"
+              role="status"
             >
               {feedback === 'correct' ? (
                 <div className="p-3 rounded-xl" style={{ background: 'var(--color-success-light)' }}>
@@ -992,16 +993,18 @@ function TestMode({ cards, setId, exitUrl }: TestModeProps) {
                   <p className="font-semibold mb-1" style={{ color: 'var(--color-danger)' }}>
                     Incorrect
                   </p>
-                  <p className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
-                    Correct answer:{' '}
-                    <span className="font-medium" style={{ color: 'var(--color-text)' }}>
-                      {stripHtml(currentQuestion.correctAnswers[0])}
-                    </span>
-                  </p>
+                  <div className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
+                    {(currentQuestion.multiCorrect?.length ?? 1) > 1 ? 'Correct answers:' : 'Correct answer:'}
+                    <div className="font-medium" style={{ color: 'var(--color-text)' }}>
+                      {(currentQuestion.multiCorrect ?? currentQuestion.correctAnswers.slice(0, 1)).map((a, i) => (
+                        <StudyContent key={i} html={a} />
+                      ))}
+                    </div>
+                  </div>
                 </div>
               )}
 
-              <Button variant="primary" className="w-full mt-4" onClick={advance}>
+              <Button autoFocus variant="primary" className="w-full mt-4" onClick={advance}>
                 {currentIndex + 1 >= questions.length ? 'See Results' : 'Next Question'}
               </Button>
             </motion.div>

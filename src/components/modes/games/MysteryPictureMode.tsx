@@ -31,6 +31,9 @@ import {
   celebrate,
   comboMultiplier,
   formatMultiplier,
+  gameKey,
+  isTypingTarget,
+  ownsEnterKey,
   useAnswerKeys,
   useEscToQuit,
   usePopups,
@@ -389,9 +392,14 @@ interface GameConfig {
 
 type Phase = 'config' | 'countdown' | 'game' | 'reveal' | 'done';
 
-function buildQuestions(pool: Card[], all: Card[], groups: Map<string, Card[]>, cfg: GameConfig, offset: number): GameQuestion[] {
+/** A name inside a sentence: "the lighthouse", but a set's own terms ("Paris", "DNA") stay as written. */
+function spokenName(picture: Picture, name: string): string {
+  return picture.cardId ? `“${name}”` : `the ${name.toLowerCase()}`;
+}
+
+function buildQuestions(pool: Card[], groups: Map<string, Card[]>, cfg: GameConfig, offset: number): GameQuestion[] {
   return fairRepeatCards(pool, Math.max(20, pool.length)).map((card, i) =>
-    buildGameQuestion(card, all, groups, cfg.questionTypes[(offset + i) % cfg.questionTypes.length], cfg.direction, offset + i),
+    buildGameQuestion(card, pool, groups, cfg.questionTypes[(offset + i) % cfg.questionTypes.length], cfg.direction, offset + i),
   );
 }
 
@@ -688,6 +696,11 @@ export default function MysteryPictureMode({ cards, setId, exitUrl }: ModeProps)
   const [best, setBest] = useState<ReturnType<typeof submitScore> | undefined>();
   const { popups, push, remove } = usePopups();
 
+  // Panels stay clickable while they animate out; these stop a second tap from counting.
+  const answeredFor = useRef(0);
+  const leftQuestion = useRef(0);
+  const guessOpen = useRef(false);
+
   const timers = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const later = useCallback((fn: () => void, ms: number) => {
     const t = setTimeout(() => {
@@ -724,7 +737,7 @@ export default function MysteryPictureMode({ cards, setId, exitUrl }: ModeProps)
         art: <img src={chosen.src} alt="" className="w-full h-full object-cover" draggable={false} />,
         cardId: chosen.cardId,
       };
-      // Keep the picture's own card out of the questions so they don't name it.
+      // Keep the picture's own card out of the questions and their choices, so they don't show or name it.
       if (cards.length > 2) questionPool = cards.filter((c) => c.id !== chosen.cardId);
     } else {
       const chosen = shuffleArray(LIBRARY)[0];
@@ -733,7 +746,7 @@ export default function MysteryPictureMode({ cards, setId, exitUrl }: ModeProps)
     setConfig(cfg);
     setPicture(pic);
     setPool(questionPool);
-    setQuestions(buildQuestions(questionPool, cards, groups, cfg, 0));
+    setQuestions(buildQuestions(questionPool, groups, cfg, 0));
     setIndex(0);
     setAsked(1);
     setCovered(new Set(Array.from({ length: cfg.tiles }, (_, i) => i)));
@@ -748,6 +761,9 @@ export default function MysteryPictureMode({ cards, setId, exitUrl }: ModeProps)
     setLastPoints(null);
     setMood('idle');
     setGuessing(false);
+    answeredFor.current = 0;
+    leftQuestion.current = 0;
+    guessOpen.current = false;
     setGuessLock(0);
     setWrongGuesses(0);
     setNotice(null);
@@ -759,6 +775,7 @@ export default function MysteryPictureMode({ cards, setId, exitUrl }: ModeProps)
   const endRound = (guessed: boolean, finalScore: number, coveredCount: number, bonus: number) => {
     if (!config) return;
     clearTimers();
+    guessOpen.current = false;
     setGuessing(false);
     setOutcome({ guessed, coveredShare: coveredCount / config.tiles, bonus });
     setBest(submitScore('mystery-picture', setId, finalScore, `${config.source}-${config.tiles}`));
@@ -769,11 +786,12 @@ export default function MysteryPictureMode({ cards, setId, exitUrl }: ModeProps)
   };
 
   const advance = () => {
-    if (!config) return;
+    if (!config || leftQuestion.current === asked) return;
+    leftQuestion.current = asked;
     let next = index + 1;
     if (next >= questions.length) {
       const tail = questions.slice(-10);
-      setQuestions([...tail, ...buildQuestions(pool, cards, groups, config, asked)]);
+      setQuestions([...tail, ...buildQuestions(pool, groups, config, asked)]);
       next = tail.length;
     }
     setIndex(next);
@@ -785,7 +803,8 @@ export default function MysteryPictureMode({ cards, setId, exitUrl }: ModeProps)
   };
 
   const answer = (isRight: boolean) => {
-    if (!config || feedback || !playing) return;
+    if (!config || feedback || !playing || guessOpen.current || answeredFor.current === asked) return;
+    answeredFor.current = asked;
     setAnswered((a) => a + 1);
     setGuessLock((l) => Math.max(0, l - 1));
     setNotice(null);
@@ -847,11 +866,13 @@ export default function MysteryPictureMode({ cards, setId, exitUrl }: ModeProps)
       return;
     }
     playSound('click');
+    guessOpen.current = true;
     setGuessing(true);
   };
 
   const makeGuess = (option: string) => {
-    if (!picture || !config || !playing) return;
+    if (!picture || !config || !playing || !guessOpen.current) return;
+    guessOpen.current = false;
     if (normalizeAnswer(option) === normalizeAnswer(picture.name)) {
       const share = covered.size / config.tiles;
       const bonus = Math.round(100 + 900 * share);
@@ -868,7 +889,7 @@ export default function MysteryPictureMode({ cards, setId, exitUrl }: ModeProps)
       setGuessLock(GUESS_LOCK);
       setGuessing(false);
       setMood('sad');
-      setNotice(`Not ${option.toLowerCase().startsWith('the ') ? option : `the ${option.toLowerCase()}`}. Guessing unlocks after ${GUESS_LOCK} more questions.`);
+      setNotice(`Not ${spokenName(picture, option)}. Guessing unlocks after ${GUESS_LOCK} more questions.`);
       playSound('wrong');
       push({ text: `-${WRONG_GUESS_COST}`, color: '#ff8a80', x: 40, y: 40 });
     }
@@ -878,21 +899,19 @@ export default function MysteryPictureMode({ cards, setId, exitUrl }: ModeProps)
   useEffect(() => {
     if (!playing) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || isTypingTarget(e.target)) return;
       if (guessing && picture) {
-        const n = parseInt(e.key, 10);
+        const n = parseInt(gameKey(e), 10);
         if (n >= 1 && n <= picture.options.length) {
           e.preventDefault();
           makeGuess(picture.options[n - 1]);
         }
         return;
       }
-      if (e.key === 'g' || e.key === 'G') {
+      if (gameKey(e) === 'g') {
         e.preventDefault();
         openGuess();
-      } else if (e.key === 'Enter' && feedback === 'wrong') {
+      } else if (e.key === 'Enter' && feedback === 'wrong' && !ownsEnterKey(e.target)) {
         e.preventDefault();
         advance();
       }
@@ -916,11 +935,11 @@ export default function MysteryPictureMode({ cards, setId, exitUrl }: ModeProps)
       <div className="mp-wall relative min-h-[calc(100dvh-8rem)] flex items-center px-4 pt-24 pb-10">
         <ResultsPanel
           mascot={<Mascot mood={stars > 0 ? 'celebrate' : 'sad'} color={ART.mascot} accessory="tufts" size={112} />}
-          title={outcome.guessed ? `It was the ${picture.name.toLowerCase()}` : 'Every tile lifted'}
+          title={outcome.guessed ? `It was ${spokenName(picture, picture.name)}` : 'Every tile lifted'}
           subtitle={
             outcome.guessed
               ? `Named with ${Math.round(outcome.coveredShare * 100)}% still covered, for a ${outcome.bonus} point bonus.`
-              : `The picture was ${picture.name.toLowerCase()}. Try naming it sooner next time.`
+              : `The picture was ${spokenName(picture, picture.name)}. Try naming it sooner next time.`
           }
           stars={stars}
           score={score}
@@ -1036,7 +1055,14 @@ export default function MysteryPictureMode({ cards, setId, exitUrl }: ModeProps)
                       className="rounded-3xl p-5 sm:p-6"
                       style={{ background: 'var(--color-surface)', border: `2px solid ${ART.brass}`, boxShadow: 'var(--shadow-card)' }}
                     >
-                      <GuessPanel options={picture.options} onPick={makeGuess} onCancel={() => setGuessing(false)} />
+                      <GuessPanel
+                        options={picture.options}
+                        onPick={makeGuess}
+                        onCancel={() => {
+                          guessOpen.current = false;
+                          setGuessing(false);
+                        }}
+                      />
                     </motion.div>
                   ) : (
                     question && (

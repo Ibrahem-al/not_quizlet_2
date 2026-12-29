@@ -6,10 +6,23 @@ export function generateId(): string {
   return crypto.randomUUID();
 }
 
-export function stripHtml(html: string): string {
-  const div = document.createElement('div');
+let inertDoc: Document | null = null;
+
+/** Parse untrusted HTML without side effects. A div from the live document runs
+ *  `<img onerror>` handlers and downloads images even when never attached. */
+export function parseInertHtml(html: string): HTMLElement {
+  inertDoc ??= document.implementation.createHTMLDocument('');
+  const div = inertDoc.createElement('div');
   div.innerHTML = html;
-  return div.textContent?.trim() ?? '';
+  return div;
+}
+
+// Line breaks and block ends separate words, but textContent ignores them.
+const BLOCK_BREAK = /<br\b[^>]*>|<\/(?:p|div|li|h[1-6]|blockquote|pre)>/gi;
+
+export function stripHtml(html: string): string {
+  if (!html) return '';
+  return parseInertHtml(html.replace(BLOCK_BREAK, ' $&')).textContent?.trim() ?? '';
 }
 
 export function hasTextContent(content: string): boolean {
@@ -18,8 +31,8 @@ export function hasTextContent(content: string): boolean {
 }
 
 export function isImageOnly(content: string): boolean {
-  const div = document.createElement('div');
-  div.innerHTML = content;
+  if (!content) return false;
+  const div = parseInertHtml(content);
   const hasImg = div.querySelector('img') !== null;
   const text = div.textContent?.trim() ?? '';
   return hasImg && text.length === 0;
@@ -105,11 +118,22 @@ export function normalizeAnswer(text: string): string {
   return stripped;
 }
 
+/** Drop Arabic short-vowel marks and tatweel. */
+function stripArabicMarks(text: string): string {
+  return text.replace(/\u0640|\u0670|[\u064b-\u0652]/g, '');
+}
+
 export function gradeAnswer(userAnswer: string, correctAnswers: string[]): boolean {
-  const normalized = normalizeAnswer(userAnswer);
+  // The typed answer is plain text, so "x < y" must not be parsed as a tag.
+  const escaped = userAnswer.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const normalized = normalizeAnswer(escaped);
   if (!normalized) return false;
+  // Most people type Arabic without vowel marks, so accept that. Marks that
+  // were typed are compared like any other letter.
+  const typedWithoutMarks = stripArabicMarks(normalized) === normalized;
   return correctAnswers.some(correct => {
-    const norm = normalizeAnswer(correct);
+    const full = normalizeAnswer(correct);
+    const norm = typedWithoutMarks ? stripArabicMarks(full) : full;
     if (normalized === norm) return true;
     const maxLen = Math.max(normalized.length, norm.length);
     if (maxLen === 0) return false;
@@ -124,7 +148,7 @@ export function gradeAnswer(userAnswer: string, correctAnswers: string[]): boole
  * No card appears N+1 times unless every card has appeared N times.
  */
 export function fairRepeatCards<T>(items: T[], count: number): T[] {
-  if (count <= 0) return [];
+  if (count <= 0 || items.length === 0) return [];
   if (count <= items.length) return shuffleArray(items).slice(0, count);
   const result: T[] = [];
   while (result.length < count) {
@@ -144,12 +168,17 @@ export function compressImage(file: File | Blob, maxSizeKB = 500): Promise<strin
         const maxDim = 1024;
         if (width > maxDim || height > maxDim) {
           const ratio = Math.min(maxDim / width, maxDim / height);
-          width *= ratio;
-          height *= ratio;
+          // At least 1px, or a very thin image becomes an empty canvas.
+          width = Math.max(1, Math.round(width * ratio));
+          height = Math.max(1, Math.round(height * ratio));
         }
         canvas.width = width;
         canvas.height = height;
-        const ctx = canvas.getContext('2d')!;
+        const ctx = canvas.getContext('2d');
+        if (!ctx || !width || !height) {
+          reject(new Error('Image could not be processed.'));
+          return;
+        }
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
