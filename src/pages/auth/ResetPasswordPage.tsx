@@ -221,7 +221,7 @@ export default function ResetPasswordPage() {
                   <button
                     type="button"
                     onClick={() => setShowPassword(!showPassword)}
-                    className="flex items-center cursor-pointer"
+                    className="tap-area flex items-center cursor-pointer"
                     style={{ color: 'var(--color-text-tertiary)' }}
                     tabIndex={-1}
                     aria-label={showPassword ? 'Hide password' : 'Show password'}
@@ -246,7 +246,7 @@ export default function ResetPasswordPage() {
                   <button
                     type="button"
                     onClick={() => setShowConfirm(!showConfirm)}
-                    className="flex items-center cursor-pointer"
+                    className="tap-area flex items-center cursor-pointer"
                     style={{ color: 'var(--color-text-tertiary)' }}
                     tabIndex={-1}
                     aria-label={showConfirm ? 'Hide password' : 'Show password'}

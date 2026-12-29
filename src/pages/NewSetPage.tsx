@@ -1,15 +1,19 @@
 import { useState, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Folder } from 'lucide-react';
 import PageTransition from '@/components/layout/PageTransition';
 import { Input } from '@/components/ui/Input';
 import { Button } from '@/components/ui/Button';
-import { useSetStore } from '@/stores/useSetStore';
-import { generateId } from '@/lib/utils';
-import type { StudySet } from '@/types';
+import { useFolderStore } from '@/stores/useFolderStore';
+import { pathLabel } from '@/lib/folderTree';
+import { createSet } from '@/lib/libraryActions';
 
 function NewSetPage() {
   const navigate = useNavigate();
-  const addSet = useSetStore((s) => s.addSet);
+  const [params] = useSearchParams();
+  const folderId = params.get('folder') ?? undefined;
+  const folders = useFolderStore((s) => s.folders);
+  const folderName = pathLabel(folderId, folders);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [titleError, setTitleError] = useState('');
@@ -27,37 +31,19 @@ function NewSetPage() {
         return;
       }
 
-      const now = Date.now();
-      const id = generateId();
-      const newSet: StudySet = {
-        id,
-        title: trimmedTitle,
-        description: description.trim(),
-        createdAt: now,
-        updatedAt: now,
-        tags: [],
-        cards: [],
-        lastStudied: 0,
-        studyStats: {
-          totalSessions: 0,
-          averageAccuracy: 0,
-          streakDays: 0,
-        },
-        visibility: 'private',
-      };
-
       setSubmitting(true);
       setSubmitError('');
       try {
-        await addSet(newSet);
-        navigate(`/sets/${id}`);
+        const id = await createSet(trimmedTitle, folderId, { description: description.trim() });
+        // Replaced, so Back returns to the folder and not to an empty form.
+        navigate(`/sets/${id}`, { replace: true });
       } catch (err) {
         console.error('Failed to create set', err);
         setSubmitError('Failed to create set. Please try again.');
         setSubmitting(false);
       }
     },
-    [title, description, addSet, navigate, submitting],
+    [title, description, folderId, navigate, submitting],
   );
 
   return (
@@ -69,6 +55,12 @@ function NewSetPage() {
         >
           Create New Set
         </h1>
+        {folderName && (
+          <p className="flex items-center gap-1.5 text-sm -mt-4 mb-6" style={{ color: 'var(--color-text-secondary)' }}>
+            <Folder size={14} className="flex-shrink-0" />
+            <span className="truncate">In <bdi>{folderName}</bdi></span>
+          </p>
+        )}
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
           <Input

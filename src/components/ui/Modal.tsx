@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useId, useRef } from 'react';
+import { type ReactNode, type RefObject, useEffect, useId, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { X } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -14,7 +14,7 @@ interface ModalProps {
 
 // Open dialogs, oldest first. Keys go to the top one only, and the page scrolls
 // again once the last one closes.
-const openPanels: object[] = [];
+const openPanels: RefObject<HTMLDivElement | null>[] = [];
 
 const sizeClasses: Record<string, string> = {
   sm: 'max-w-sm',
@@ -80,13 +80,17 @@ export function Modal({
     const previouslyFocused = document.activeElement as HTMLElement | null;
     const panel = panelRef.current;
     if (panel) {
-      const focusable = panel.querySelector<HTMLElement>(
-        'input, textarea, select, button:not([data-modal-close]), [href], [tabindex]:not([tabindex="-1"])',
-      );
+      const focusable =
+        panel.querySelector<HTMLElement>('[data-autofocus]') ??
+        panel.querySelector<HTMLElement>(
+          'input, textarea, select, button:not([data-modal-close]), [href], [tabindex]:not([tabindex="-1"])',
+        );
       (focusable ?? panel).focus();
     }
     return () => {
-      previouslyFocused?.focus?.();
+      // Not when another dialog has opened meanwhile and holds the focus.
+      const top = openPanels.at(-1);
+      if (!top || top.current?.contains(previouslyFocused)) previouslyFocused?.focus?.();
     };
   }, [isOpen]);
 

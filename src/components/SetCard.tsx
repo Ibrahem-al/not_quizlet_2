@@ -1,15 +1,21 @@
-import React, { useState, useCallback } from 'react';
+import React, { lazy, Suspense, useState, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { SetDetailPage } from '@/routes';
-import { Trash2 } from 'lucide-react';
+import { Folder, FolderInput, Trash2 } from 'lucide-react';
 import type { StudySet } from '@/types';
 import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
 
+const MoveToFolderModal = lazy(() => import('@/components/MoveToFolderModal'));
+
 interface SetCardProps {
   set: StudySet;
+  /** Folder path, where the page itself doesn't already say it. */
+  location?: string;
+  /** The card that made this set a search result. */
+  matchedCard?: { term: string; definition: string };
   onDelete: (id: string) => void;
 }
 
@@ -27,9 +33,14 @@ function formatRelativeTime(timestamp: number): string {
   return 'just now';
 }
 
-function SetCard({ set, onDelete }: SetCardProps) {
+const iconButtonClass =
+  'tap-area flex-shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity p-1 rounded cursor-pointer';
+
+function SetCard({ set, location, matchedCard, onDelete }: SetCardProps) {
   const navigate = useNavigate();
   const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [moveUsed, setMoveUsed] = useState(false);
 
   const handleClick = useCallback(() => {
     navigate(`/sets/${set.id}`);
@@ -75,9 +86,23 @@ function SetCard({ set, onDelete }: SetCardProps) {
             >
               {set.title}
             </h3>
+            <span className="flex flex-shrink-0 gap-1 [@media(hover:none)]:gap-4">
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                setMoveUsed(true);
+                setMoveOpen(true);
+              }}
+              className={`${iconButtonClass} hover:bg-[var(--color-muted)]`}
+              style={{ color: 'var(--color-text-tertiary)', border: 'none' }}
+              aria-label="Move set"
+              title="Move to folder"
+            >
+              <FolderInput size={16} />
+            </button>
             <button
               onClick={handleDelete}
-              className="flex-shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity p-1 rounded cursor-pointer"
+              className={iconButtonClass}
               style={{
                 color: 'var(--color-text-tertiary)',
                 background: 'transparent',
@@ -95,6 +120,7 @@ function SetCard({ set, onDelete }: SetCardProps) {
             >
               <Trash2 size={16} />
             </button>
+            </span>
           </div>
 
           {set.description && (
@@ -123,6 +149,27 @@ function SetCard({ set, onDelete }: SetCardProps) {
             )}
           </div>
 
+          {location && (
+            <p
+              className="mt-1 flex items-center gap-1 text-xs"
+              style={{ color: 'var(--color-text-tertiary)' }}
+              title={location}
+            >
+              <Folder size={12} className="flex-shrink-0" />
+              <span className="truncate"><bdi>{location}</bdi></span>
+            </p>
+          )}
+
+          {matchedCard && (
+            <p
+              className="mt-2 text-xs line-clamp-2 [overflow-wrap:anywhere]"
+              style={{ color: 'var(--color-text-secondary)' }}
+            >
+              Card: <bdi>{matchedCard.term || '(picture)'}</bdi>
+              {matchedCard.definition && <> = <bdi>{matchedCard.definition}</bdi></>}
+            </p>
+          )}
+
           {set.tags.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1">
               {set.tags.slice(0, 4).map((tag) => (
@@ -137,6 +184,12 @@ function SetCard({ set, onDelete }: SetCardProps) {
           )}
         </Card>
       </div>
+
+      {moveUsed && (
+        <Suspense fallback={null}>
+          <MoveToFolderModal isOpen={moveOpen} onClose={() => setMoveOpen(false)} kind="set" id={set.id} />
+        </Suspense>
+      )}
 
       <Modal
         isOpen={showDeleteModal}
@@ -172,6 +225,9 @@ function SetCard({ set, onDelete }: SetCardProps) {
 export default React.memo(SetCard, (prev, next) => {
   return (
     prev.set.id === next.set.id &&
+    prev.location === next.location &&
+    prev.matchedCard?.term === next.matchedCard?.term &&
+    prev.matchedCard?.definition === next.matchedCard?.definition &&
     prev.set.updatedAt === next.set.updatedAt &&
     prev.set.title === next.set.title &&
     prev.set.cards.length === next.set.cards.length

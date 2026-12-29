@@ -284,7 +284,7 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
                 <button
                   key={n}
                   onClick={() => setQuestionCount(n)}
-                  className="px-3 py-1 rounded-full text-xs font-medium cursor-pointer"
+                  className="tap-area px-3 py-1 rounded-full text-xs font-medium cursor-pointer"
                   style={{
                     background: questionCount === n ? 'var(--color-primary)' : 'transparent',
                     color: questionCount === n ? 'white' : 'var(--color-text-secondary)',
@@ -296,7 +296,7 @@ function LearnMode({ cards, setId, exitUrl }: LearnModeProps) {
               ))}
               <button
                 onClick={() => setQuestionCount(cards.length)}
-                className="px-3 py-1 rounded-full text-xs font-medium cursor-pointer"
+                className="tap-area px-3 py-1 rounded-full text-xs font-medium cursor-pointer"
                 style={{
                   background: questionCount === cards.length ? 'var(--color-primary)' : 'transparent',
                   color: questionCount === cards.length ? 'white' : 'var(--color-text-secondary)',

@@ -50,6 +50,8 @@ interface SetStore {
   loading: boolean;
   searchQuery: string;
 
+  /** Read this device's copy, once per session. */
+  hydrate: () => Promise<void>;
   loadSets: (options?: LoadOptions) => Promise<void>;
   /** Re-read this device's copy, e.g. after a different user signed in. */
   reloadLocal: () => Promise<void>;
@@ -60,6 +62,8 @@ interface SetStore {
   /** Save what the editor changed since `base`, merged into the stored copy,
    *  so edits, folder moves and study progress made meanwhile all survive. */
   saveEdits: (id: string, base: SetContent, edited: SetContent) => Promise<StudySet>;
+  /** Rename or move a set without touching anything else in it. */
+  patchDetails: (id: string, patch: Pick<StudySet, 'title'> | { folderId?: string }) => Promise<void>;
   removeSet: (id: string) => Promise<void>;
   setSearchQuery: (query: string) => void;
 }
@@ -119,22 +123,25 @@ export const useSetStore = create<SetStore>((set, get) => {
       setsHydrated = true;
     },
 
-    loadSets: async (options?: LoadOptions) => {
+    hydrate: async () => {
       // Local hydration happens once per session: after it, every write goes
       // through this store, so re-reading IndexedDB on each page visit only
       // cost a structured clone of every set (and a new `sets` identity).
-      if (!setsHydrated) {
-        localLoadInFlight ??= (async () => {
-          set({ loading: true });
-          try {
-            await get().reloadLocal();
-          } finally {
-            set({ loading: false });
-            localLoadInFlight = null;
-          }
-        })();
-        await localLoadInFlight;
-      }
+      if (setsHydrated) return;
+      localLoadInFlight ??= (async () => {
+        set({ loading: true });
+        try {
+          await get().reloadLocal();
+        } finally {
+          set({ loading: false });
+          localLoadInFlight = null;
+        }
+      })();
+      await localLoadInFlight;
+    },
+
+    loadSets: async (options?: LoadOptions) => {
+      await get().hydrate();
 
       // Local sets are on screen already; the rest is background work.
       if (!isSupabaseConfigured()) return;
@@ -200,6 +207,20 @@ export const useSetStore = create<SetStore>((set, get) => {
       if (!saved) throw new Error('This set no longer exists on this device.');
       commit(saved);
       return saved;
+    },
+
+    patchDetails: async (id, patch) => {
+      const saved = await changeSet(id, 'content', (current) =>
+        current
+          ? {
+              ...current,
+              ...patch,
+              userId: current.userId || signedInId(),
+              updatedAt: Date.now(),
+            }
+          : null,
+      );
+      if (saved) commit(saved);
     },
 
     removeSet: async (id: string) => {

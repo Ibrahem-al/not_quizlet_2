@@ -22,6 +22,7 @@ import {
   writeCloudFolder,
   writeCloudSet,
 } from '@/lib/cloudSync';
+import { isLazyImageMigrationEnabled, isStorageImageUploadsEnabled } from '@/lib/featureFlags';
 import { emitLocalChange } from '@/lib/localChanges';
 import { contentOf, planCleanup, reconcileSet } from '@/lib/setMerge';
 import { isSupabaseConfigured } from '@/lib/supabase';
@@ -61,7 +62,9 @@ export const useSyncStatusStore = create<SyncStatusStore>(() => ({
   itemErrors: {},
 }));
 
-const COALESCE_MS = 2000;
+/** The device saves at once; this only spaces out uploads while someone is
+ *  typing. Leaving or hiding the page sends whatever is waiting. */
+const COALESCE_MS = 5000;
 /** Study progress rewrites the whole set row after every answer, so it waits
  *  much longer: about one upload per 30s of studying instead of one each. */
 const BACKGROUND_COALESCE_MS = 30_000;
@@ -121,7 +124,7 @@ function schedule(key: string, delay: number): void {
 }
 
 export interface QueueOptions {
-  /** Study progress: coalesce for 30s instead of 2s. */
+  /** Study progress: coalesce for 30s instead of 5s. */
   background?: boolean;
 }
 
@@ -216,6 +219,22 @@ export function flushSyncQueue(): void {
     failures.delete(key);
     schedule(key, 0);
   }
+  reportStatus();
+}
+
+/** Queue whatever this device has not sent yet, e.g. from before a restart.
+ *  Unlike a pull this works while the server is unreachable, and the normal
+ *  retries then send it as soon as the server answers again. */
+export async function queueUnsent(userId: string): Promise<void> {
+  for (const { key, base, foreign } of await db.syncMeta.toArray()) {
+    if (foreign) continue;
+    const at = key.indexOf(':');
+    const table = key.slice(0, at) === 'set' ? db.sets : db.folders;
+    const item = await table.get(key.slice(at + 1));
+    if (item?.userId === userId && item.updatedAt !== base) schedule(key, COALESCE_MS);
+  }
+  await queuePendingDeletes('set', userId);
+  await queuePendingDeletes('folder', userId);
   reportStatus();
 }
 
@@ -466,6 +485,55 @@ export async function pullSets(userId: string): Promise<void> {
   await cleanUpSharedCopies(userId);
   await pruneRecovery();
   reportStatus({ lastSyncedAt: Date.now() });
+  void moveEmbeddedImages(userId);
+}
+
+let movingImages = false;
+/** Sets whose pictures could not be moved; tried again next visit. */
+const imageMoveFailed = new Set<string>();
+
+/** Older sets carry their pictures inside the card text, which makes a set
+ *  megabytes large every time it is saved, downloaded or opened from a link.
+ *  Moves them to image storage in the background, one set at a time. */
+async function moveEmbeddedImages(userId: string): Promise<void> {
+  if (movingImages || isOffline() || !isStorageImageUploadsEnabled()) return;
+  if (!isLazyImageMigrationEnabled()) return;
+  movingImages = true;
+  try {
+    const embedded = (await db.sets.toArray()).filter(
+      (s) => s.userId === userId && !s.hiddenReason && hasEmbeddedImages(s),
+    );
+    for (const { id } of embedded) {
+      if (currentUserId() !== userId || isOffline()) return;
+      if (imageMoveFailed.has(id)) continue;
+      const [set, meta] = [await db.sets.get(id), await getMeta('set', id)];
+      // Sets with unsent changes move their pictures when they are uploaded.
+      if (!set || meta.foreign || meta.base !== set.updatedAt) continue;
+      try {
+        // Upload the pictures first: the set only changes once all are stored.
+        const prepared = await prepareSetForCloudSync(set);
+        const moved = await db.transaction('rw', db.sets, async () => {
+          const current = await db.sets.get(id);
+          if (!current || current.updatedAt !== set.updatedAt) return false;
+          // The smallest new version, so the library keeps its order.
+          await db.sets.put({ ...current, cards: prepared.cards, updatedAt: set.updatedAt + 1 });
+          return true;
+        });
+        if (moved) await syncNow('set', id);
+      } catch (error) {
+        imageMoveFailed.add(id);
+        console.warn('Pictures of a set could not be moved yet:', error);
+      }
+    }
+  } finally {
+    movingImages = false;
+  }
+}
+
+function hasEmbeddedImages(set: StudySet): boolean {
+  return set.cards.some((c) =>
+    [c.term, c.definition, c.imageData].some((text) => text?.includes('data:image/')),
+  );
 }
 
 /** Change local-only bookkeeping without marking the set as edited. */
@@ -523,6 +591,18 @@ async function cleanUpSharedCopies(userId: string): Promise<void> {
 // Folders (small rows: the newest edit wins)
 // ------------------------------------------------------------
 
+/** Another device may have moved `parentId` into `id` meanwhile. The database
+ *  follows parents when it checks shared folders, so a loop must never reach it. */
+async function wouldLoop(id: string, parentId: string, userId: string): Promise<boolean> {
+  const cloud = new Map((await fetchCloudFolders(userId)).map((f) => [f.id, f.parentFolderId]));
+  const seen = new Set<string>();
+  for (let at: string | undefined = parentId; at && !seen.has(at); at = cloud.get(at)) {
+    if (at === id) return true;
+    seen.add(at);
+  }
+  return false;
+}
+
 async function pushFolder(id: string, userId: string, seen = new Set<string>()): Promise<string> {
   seen.add(id);
   for (let round = 0; round < MAX_CONFLICT_ROUNDS; round += 1) {
@@ -538,7 +618,10 @@ async function pushFolder(id: string, userId: string, seen = new Set<string>()):
         await pushFolder(parentId, userId, seen);
       }
     }
-    const parentReady = parentId && (await getMeta('folder', parentId)).base !== null;
+    const parentReady =
+      parentId &&
+      (await getMeta('folder', parentId)).base !== null &&
+      !(await wouldLoop(id, parentId, userId));
     const row: Folder = { ...folder, userId, parentFolderId: parentReady ? parentId : undefined };
 
     const result = await writeCloudFolder(row, meta.base);

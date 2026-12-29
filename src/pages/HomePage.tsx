@@ -1,7 +1,6 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useDeferredValue } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Search, Plus, BarChart3, FolderOpen, PanelLeftClose, PanelLeft, Flame } from 'lucide-react';
-import type Fuse from 'fuse.js';
+import { Search, Plus, BarChart3, Folder, FolderPlus, PanelLeftClose, PanelLeft, Flame } from 'lucide-react';
 import PageTransition from '@/components/layout/PageTransition';
 import { useSetStore } from '@/stores/useSetStore';
 import { useFolderStore } from '@/stores/useFolderStore';
@@ -11,14 +10,21 @@ import { Spinner } from '@/components/ui/Spinner';
 import SetCard from '@/components/SetCard';
 import FolderSidebar from '@/components/FolderSidebar';
 import LibraryCare from '@/components/LibraryCare';
-import type { StudySet } from '@/types';
+import { FolderCard, FolderGrid } from '@/components/FolderCard';
+import { NewFolderForm } from '@/components/NewFolderForm';
+import { Modal } from '@/components/ui/Modal';
+import { foldersIn, pathLabel } from '@/lib/folderTree';
+import { createFolder } from '@/lib/libraryActions';
+import { searchLibrary, type SetResult } from '@/lib/search';
+import { FOLDER_COLORS } from '@/lib/utils';
 
 function HomePage() {
   const navigate = useNavigate();
   const { sets, loading, searchQuery, setSearchQuery, loadSets, removeSet } =
     useSetStore();
-  const { folders, selectedFolderId, loadFolders, selectFolder } =
-    useFolderStore();
+  const folders = useFolderStore((s) => s.folders);
+  const loadFolders = useFolderStore((s) => s.loadFolders);
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   useEffect(() => {
@@ -26,49 +32,21 @@ function HomePage() {
     loadFolders();
   }, [loadSets, loadFolders]);
 
-  // Fuse indexes every card term of every set, so the library is loaded and
-  // the index built only once the user actually searches.
   const searching = searchQuery.trim().length > 0;
-  const [FuseCtor, setFuseCtor] = useState<typeof Fuse | null>(null);
-  useEffect(() => {
-    if (!searching || FuseCtor) return;
-    let cancelled = false;
-    void import('fuse.js').then((m) => {
-      if (!cancelled) setFuseCtor(() => m.default);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [searching, FuseCtor]);
-
-  const fuse = useMemo(
-    () =>
-      searching && FuseCtor
-        ? new FuseCtor<StudySet>(sets, {
-            threshold: 0.4,
-            keys: ['title', 'tags', 'cards.term'],
-          })
-        : null,
-    [sets, searching, FuseCtor],
+  // Typing stays quick in a large library: results may arrive a moment later.
+  const query = useDeferredValue(searchQuery);
+  const results = useMemo(
+    () => (query.trim() ? searchLibrary(query, sets, folders) : null),
+    [query, sets, folders],
   );
-
-  const filteredSets = useMemo(() => {
-    let result = sets;
-
-    if (searching) {
-      // Until Fuse arrives (one small chunk), fall back to a title match.
-      const q = searchQuery.trim().toLowerCase();
-      result = fuse
-        ? fuse.search(searchQuery).map((r) => r.item)
-        : sets.filter((s) => s.title.toLowerCase().includes(q));
-    }
-
-    if (selectedFolderId) {
-      result = result.filter((s) => s.folderId === selectedFolderId);
-    }
-
-    return result;
-  }, [sets, searchQuery, searching, selectedFolderId, fuse]);
+  const shownSets: SetResult[] = results?.sets ?? sets.map((set) => ({ set }));
+  const shownFolders = results?.folders ?? [];
+  const topFolders = useMemo(() => foldersIn(undefined, folders), [folders]);
+  // Sets from every folder are listed together, so each says where it is.
+  const paths = useMemo(
+    () => new Map(folders.map((f) => [f.id, pathLabel(f.id, folders)])),
+    [folders],
+  );
 
   const handleDelete = useCallback(
     (id: string) => {
@@ -86,10 +64,6 @@ function HomePage() {
       </PageTransition>
     );
   }
-
-  const selectedFolder = selectedFolderId
-    ? folders.find((f) => f.id === selectedFolderId)
-    : null;
 
   return (
     <PageTransition>
@@ -126,7 +100,9 @@ function HomePage() {
               </button>
               <div className="flex-1">
                 <Input
-                  placeholder="Search sets..."
+                  placeholder="Search sets, cards and folders..."
+                  aria-label="Search sets, cards and folders"
+                  type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   icon={<Search size={18} />}
@@ -161,82 +137,69 @@ function HomePage() {
             </div>
           </div>
 
-          {/* Mobile folder filter pills */}
-          {folders.length > 0 && (
+          {/* Folders on phones, where there is no sidebar */}
+          {!searching && (
             <div className="flex md:hidden items-center gap-2 mb-4 overflow-x-auto pb-1">
               <button
-                onClick={() => selectFolder(null)}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm font-medium whitespace-nowrap cursor-pointer transition-colors"
+                type="button"
+                onClick={() => setNewFolderOpen(true)}
+                className="flex items-center gap-1.5 min-h-10 px-3 rounded-full text-sm font-medium whitespace-nowrap cursor-pointer flex-shrink-0"
                 style={{
-                  background: selectedFolderId === null
-                    ? 'var(--color-primary)'
-                    : 'var(--color-muted)',
-                  color: selectedFolderId === null
-                    ? '#ffffff'
-                    : 'var(--color-text-secondary)',
-                  border: 'none',
+                  color: 'var(--color-text-secondary)',
+                  border: '1px dashed var(--color-border)',
+                  fontFamily: 'var(--font-sans)',
                 }}
               >
-                All Sets
+                <FolderPlus size={14} />
+                New Folder
               </button>
-              {folders.filter((f) => !f.parentFolderId).map((folder) => (
+              {topFolders.map((folder) => (
                 <button
                   key={folder.id}
-                  onClick={() => selectFolder(folder.id)}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm font-medium whitespace-nowrap cursor-pointer transition-colors"
+                  type="button"
+                  onClick={() => navigate(`/folders/${folder.id}`)}
+                  aria-label={`Open folder ${folder.name}`}
+                  className="flex items-center gap-1.5 min-h-10 px-3 rounded-full text-sm font-medium whitespace-nowrap cursor-pointer flex-shrink-0 max-w-[60vw]"
                   style={{
-                    background:
-                      selectedFolderId === folder.id
-                        ? 'var(--color-primary)'
-                        : 'var(--color-muted)',
-                    color:
-                      selectedFolderId === folder.id
-                        ? '#ffffff'
-                        : 'var(--color-text-secondary)',
+                    background: 'var(--color-muted)',
+                    color: 'var(--color-text-secondary)',
                     border: 'none',
+                    fontFamily: 'var(--font-sans)',
                   }}
                 >
-                  <FolderOpen size={14} />
-                  {folder.name}
+                  <Folder size={14} className="flex-shrink-0" style={{ color: FOLDER_COLORS[folder.color] }} />
+                  <span className="truncate"><bdi>{folder.name}</bdi></span>
                 </button>
               ))}
             </div>
           )}
 
-          {/* Active folder indicator */}
-          {selectedFolder && (
-            <div className="flex flex-wrap items-center gap-2 mb-4">
-              <span className="text-sm" style={{ color: 'var(--color-text-tertiary)' }}>
-                Showing sets in:
-              </span>
-              <button
-                onClick={() => navigate(`/folders/${selectedFolder.id}`)}
-                className="flex items-center gap-1.5 text-sm font-medium cursor-pointer min-w-0 max-w-full"
-                style={{ color: 'var(--color-primary)', background: 'none', border: 'none', fontFamily: 'var(--font-sans)' }}
-              >
-                <FolderOpen size={14} className="flex-shrink-0" />
-                <span className="truncate">{selectedFolder.name}</span>
-              </button>
-              <button
-                onClick={() => selectFolder(null)}
-                className="text-xs cursor-pointer"
-                style={{ color: 'var(--color-text-tertiary)', background: 'none', border: 'none', fontFamily: 'var(--font-sans)' }}
-              >
-                Clear
-              </button>
+          <LibraryCare sets={sets} folders={folders} />
+
+          {shownFolders.length > 0 && (
+            <div className="mb-4">
+              <FolderGrid>
+              {shownFolders.map((folder) => (
+                <FolderCard key={folder.id} folder={folder} detail={paths.get(folder.id) ?? ''} />
+              ))}
+              </FolderGrid>
             </div>
           )}
 
-          <LibraryCare sets={sets} />
-
           {/* Set grid or empty state */}
-          {filteredSets.length > 0 ? (
+          {shownSets.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {filteredSets.map((set) => (
-                <SetCard key={set.id} set={set} onDelete={handleDelete} />
+              {shownSets.map(({ set, card }) => (
+                <SetCard
+                  key={set.id}
+                  set={set}
+                  location={set.folderId && paths.get(set.folderId)}
+                  matchedCard={card}
+                  onDelete={handleDelete}
+                />
               ))}
             </div>
-          ) : (
+          ) : shownFolders.length > 0 ? null : (
             <div className="flex flex-col items-center justify-center py-20 text-center">
               <div
                 className="w-16 h-16 rounded-full flex items-center justify-center mb-4"
@@ -251,21 +214,17 @@ function HomePage() {
                 className="text-lg font-semibold mb-1"
                 style={{ color: 'var(--color-text)' }}
               >
-                {searchQuery
-                  ? 'No sets found'
-                  : selectedFolderId
-                    ? 'No sets in this folder'
-                    : 'No study sets yet'}
+                {searching ? 'Nothing found' : 'No study sets yet'}
               </h2>
               <p
                 className="text-sm mb-4"
                 style={{ color: 'var(--color-text-secondary)' }}
               >
-                {searchQuery
-                  ? 'Try a different search term'
+                {searching
+                  ? 'Titles, tags, cards and folder names were searched. Try fewer or different words.'
                   : 'Create your first study set to get started'}
               </p>
-              {!searchQuery && (
+              {!searching && (
                 <Button
                   variant="primary"
                   onClick={() => navigate('/sets/new')}
@@ -278,6 +237,16 @@ function HomePage() {
           )}
         </div>
       </div>
+
+      <Modal isOpen={newFolderOpen} onClose={() => setNewFolderOpen(false)} title="New Folder" size="sm">
+        <NewFolderForm
+          onCreate={async (name, color) => {
+            await createFolder(name, color, undefined);
+            setNewFolderOpen(false);
+          }}
+          onCancel={() => setNewFolderOpen(false)}
+        />
+      </Modal>
     </PageTransition>
   );
 }

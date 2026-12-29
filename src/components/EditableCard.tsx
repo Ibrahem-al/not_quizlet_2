@@ -1,4 +1,5 @@
 import { memo, useCallback, useRef, useEffect, useMemo, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { GripVertical, Trash2, AlertCircle } from 'lucide-react';
@@ -174,8 +175,14 @@ const EditableCard = memo(
           onClick={(e) => {
             if (isActive) return;
             const inDefinition = (e.target as Element).closest('[data-side="definition"]');
-            setClickedField(inDefinition ? 'definition' : 'term');
-            onActivate(card.id);
+            // Opened and focused within the tap itself: iPhones only bring up
+            // the keyboard for a field that gets the focus right then.
+            flushSync(() => {
+              setClickedField(inDefinition ? 'definition' : 'term');
+              onActivate(card.id);
+            });
+            const editors = containerRef.current?.querySelectorAll<HTMLElement>('.ProseMirror');
+            editors?.[inDefinition ? 1 : 0]?.focus({ preventScroll: true });
           }}
         >
           {/* Term */}

@@ -23,6 +23,23 @@ export default defineConfig({
           { src: '/favicon.svg', sizes: '512x512', type: 'image/svg+xml' },
         ],
       },
+      workbox: {
+        runtimeCaching: [
+          {
+            // A stored picture never changes: download it once, then keep it
+            // on the device. Saves transfer and makes pictures work offline.
+            urlPattern: ({ url }) =>
+              url.pathname.includes('/storage/v1/object/public/card-images/'),
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'card-images',
+              cacheableResponse: { statuses: [200] },
+              expiration: { maxEntries: 1500, purgeOnQuotaError: true },
+              fetchOptions: { mode: 'cors', credentials: 'omit' },
+            },
+          },
+        ],
+      },
     }),
   ],
   resolve: {

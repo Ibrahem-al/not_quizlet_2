@@ -1,11 +1,12 @@
 import { Routes, Route, useLocation } from 'react-router-dom';
-import { Suspense, useEffect } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import Layout from '@/components/layout/Layout';
 import RequireAuth from '@/components/RequireAuth';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import { Spinner } from '@/components/ui/Spinner';
 import { ToastContainer } from '@/components/ui/Toast';
 import { useThemeStore } from '@/stores/useThemeStore';
+import { useNameNoticeStore } from '@/stores/useNameNoticeStore';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { startCloudBootstrap } from '@/lib/cloudBootstrap';
 import { whenIdle } from '@/lib/lazyWithPreload';
@@ -32,11 +33,16 @@ import {
   NotFoundPage,
 } from '@/routes';
 
+const NameNoticeDialog = lazy(() => import('@/components/NameNoticeDialog'));
+
 /** Same flag migrateOversizedImages() sets in cloudSync.ts. */
 const IMAGE_MIGRATION_KEY = 'studyflow_images_migrated';
 
 function App() {
   const location = useLocation();
+  const nameNotices = useNameNoticeStore((s) => s.notices.length);
+  const [nameDialogUsed, setNameDialogUsed] = useState(false);
+  if (nameNotices > 0 && !nameDialogUsed) setNameDialogUsed(true);
 
   useEffect(() => {
     useThemeStore.getState();
@@ -102,6 +108,12 @@ function App() {
           </Suspense>
         </Layout>
       </ErrorBoundary>
+      {/* Outside the pages, so it stays open while the app moves on. */}
+      {nameDialogUsed && (
+        <Suspense fallback={null}>
+          <NameNoticeDialog />
+        </Suspense>
+      )}
       <ToastContainer />
     </>
   );

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyContent, contentOf, findSameNameSets, mergeContent, mergeProgress, planCleanup, reconcileSet, stripSharedCopySuffix } from '@/lib/setMerge';
+import { applyContent, contentOf, mergeContent, mergeProgress, planCleanup, reconcileSet, stripSharedCopySuffix } from '@/lib/setMerge';
 import { card, makeSet, reviewed } from './helpers';
 
 const base = makeSet('s', { cards: [card('a'), card('b'), card('c')] });
@@ -115,8 +115,5 @@ describe('planCleanup', () => {
     const plan = planCleanup(sets);
     expect(planCleanup([...sets].reverse())).toEqual(plan);
     expect(planCleanup(plan.updates)).toEqual({ updates: [], removals: [] });
-  });
-  it('offers same-name sets with different cards for review', () => {
-    expect(findSameNameSets([makeSet('1', { title }), makeSet('2', { title, cards: [card('q')] }), makeSet('3')])).toHaveLength(1);
   });
 });

@@ -22,7 +22,8 @@ export function lazyWithPreload<T extends AnyComponent>(
     return pending;
   };
   const component = lazy(load) as PreloadableComponent<T>;
-  component.preload = load;
+  // A failed preload is harmless: opening the screen tries again.
+  component.preload = () => load().catch(() => {});
   return component;
 }
 

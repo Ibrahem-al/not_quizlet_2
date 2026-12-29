@@ -96,7 +96,8 @@ export async function uploadCardImage(
   const { error } = await client.storage
     .from(CARD_IMAGE_BUCKET)
     .upload(path, blob, {
-      cacheControl: '3600',
+      // Every upload gets its own path, so a picture never changes.
+      cacheControl: '31536000',
       upsert: false,
       contentType,
     });

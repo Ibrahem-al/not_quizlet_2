@@ -25,11 +25,13 @@ import { generateId, hasDefinitionContent, hasTermContent, stripHtml } from '@/l
 import { useSetStore } from '@/stores/useSetStore';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { useFilterStore } from '@/stores/useFilterStore';
+import { useNameNoticeStore } from '@/stores/useNameNoticeStore';
 import { useToastStore } from '@/stores/useToastStore';
 import { isSupabaseConfigured } from '@/lib/supabase';
 import { getShareLinkErrorMessage } from '@/lib/cloudSync';
 import { clearDraft, writeDraft } from '@/lib/drafts';
 import { contentOf, type SetContent } from '@/lib/setMerge';
+import { nameFor } from '@/lib/libraryActions';
 import { copyText, shareSet, unshareSet } from '@/lib/sharing';
 import { resolveSetId, useSyncStatusStore } from '@/lib/syncEngine';
 import PageTransition from '@/components/layout/PageTransition';
@@ -61,6 +63,8 @@ function useMountOnFirstOpen(open: boolean): boolean {
 type SaveStatus = 'saved' | 'saving' | 'unsaved' | 'error';
 
 const SAVE_DELAY_MS = 1500;
+/** Someone who never pauses is still saved this often. */
+const MAX_UNSAVED_MS = 5000;
 
 function createEmptyCard(): Card {
   return {
@@ -112,6 +116,7 @@ function SetDetailPage() {
   const [filterApplied, setFilterApplied] = useState(filterBelongsToThisSet);
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveDueRef = useRef(0);
   const localSetRef = useRef<StudySet | null>(null);
   localSetRef.current = localSet;
   /** Content the unsaved edits started from, for merging on save. */
@@ -284,8 +289,11 @@ function SetDetailPage() {
   const scheduleSave = useCallback(() => {
     editCountRef.current += 1;
     setSaveStatus('unsaved');
+    const now = Date.now();
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(() => void save(), SAVE_DELAY_MS);
+    else saveDueRef.current = now + MAX_UNSAVED_MS;
+    const delay = Math.max(0, Math.min(SAVE_DELAY_MS, saveDueRef.current - now));
+    saveTimerRef.current = setTimeout(() => void save(), delay);
   }, [save]);
 
   // Save right away when leaving the page, switching apps or closing the tab.
@@ -322,14 +330,23 @@ function SetDetailPage() {
 
   const handleTitleBlur = useCallback(() => {
     setEditingTitle(false);
-    setLocalSet((prev) => {
-      if (!prev) return prev;
-      const trimmed = prev.title.trim();
-      // Revert to the pre-edit title if the field was blanked out entirely.
-      return { ...prev, title: trimmed || editStartTitleRef.current };
+    const current = localSetRef.current;
+    if (!current) return;
+    // Revert to the pre-edit title if the field was blanked out entirely.
+    const wanted = current.title.trim() || editStartTitleRef.current;
+    const renamed = wanted !== editStartTitleRef.current;
+    const title = renamed ? nameFor('set', current.id, wanted) : wanted;
+    if (title === current.title && !saveTimerRef.current) return;
+    localSetRef.current = { ...current, title };
+    setLocalSet(localSetRef.current);
+    editCountRef.current += 1;
+    // Saved first, so a name chosen in the dialog comes after this one.
+    void save().then(() => {
+      if (title !== wanted) {
+        useNameNoticeStore.getState().add([{ kind: 'set', id: current.id, wanted, name: title }]);
+      }
     });
-    scheduleSave();
-  }, [scheduleSave]);
+  }, [save]);
 
   const handleDescChange = useCallback(
     (val: string) => {
@@ -638,8 +655,9 @@ function SetDetailPage() {
               {tag}
               <button
                 type="button"
-                className="ml-1 cursor-pointer"
+                className="tap-area ml-1 cursor-pointer"
                 style={{ background: 'none', border: 'none', padding: 0 }}
+                aria-label={`Remove tag ${tag}`}
                 onClick={() => handleRemoveTag(tag)}
               >
                 <X size={12} />
@@ -651,7 +669,7 @@ function SetDetailPage() {
             onChange={(e) => setTagInput(e.target.value)}
             onKeyDown={handleAddTag}
             placeholder="Add tag..."
-            className="text-sm bg-transparent outline-none w-24"
+            className="text-sm bg-transparent outline-none w-28 py-1.5"
             style={{
               color: 'var(--color-text)',
               border: 'none',
@@ -751,7 +769,7 @@ function SetDetailPage() {
             </span>
             <button
               onClick={handleCopyShareLink}
-              className="shrink-0 px-3 py-1 rounded-md text-xs font-medium cursor-pointer"
+              className="tap-area shrink-0 px-3 py-1 rounded-md text-xs font-medium cursor-pointer"
               style={{
                 background: 'var(--color-primary)',
                 color: 'white',
@@ -966,8 +984,8 @@ function SetDetailPage() {
             <MoveToFolderModal
               isOpen={folderModalOpen}
               onClose={() => setFolderModalOpen(false)}
-              setId={localSet.id}
-              currentFolderId={localSet.folderId}
+              kind="set"
+              id={localSet.id}
             />
           )}
         </Suspense>

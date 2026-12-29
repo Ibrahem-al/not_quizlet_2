@@ -30,9 +30,10 @@ export async function openDevice(cloud: FakeCloud, storage?: { idb: IDBFactory }
   Dexie.dependencies.indexedDB = idb;
   vi.doMock('@/lib/supabase', () => ({ supabase: cloud.client, isSupabaseConfigured: () => true }));
 
-  const [dbm, engine, auth, sets, folders, sharing, cloudSync, active] = await Promise.all([
+  const [dbm, engine, auth, sets, folders, sharing, cloudSync, active, library, notices] = await Promise.all([
     import('@/db'), import('@/lib/syncEngine'), import('@/stores/useAuthStore'), import('@/stores/useSetStore'),
     import('@/stores/useFolderStore'), import('@/lib/sharing'), import('@/lib/cloudSync'), import('@/lib/activeUser'),
+    import('@/lib/libraryActions'), import('@/stores/useNameNoticeStore'),
   ]);
   const signIn = async (id: string | null) => {
     cloud.sessionUser = id;
@@ -55,10 +56,17 @@ export async function openDevice(cloud: FakeCloud, storage?: { idb: IDBFactory }
     }
   };
   return {
-    idb, db: dbm.db, dbm, engine, sharing, cloudSync, signIn, pull, sync,
+    idb, db: dbm.db, dbm, engine, sharing, cloudSync, library, signIn, pull, sync,
     get store() { return sets.useSetStore.getState(); },
     get folders() { return folders.useFolderStore.getState(); },
     set: (id: string) => sets.useSetStore.getState().sets.find((s) => s.id === id),
+    folder: (id: string) => folders.useFolderStore.getState().folders.find((f) => f.id === id),
+    /** Names the user was told about, and forget them. */
+    told: () => {
+      const store = notices.useNameNoticeStore.getState();
+      store.clear();
+      return store.notices.map((n) => n.name);
+    },
     status: () => engine.useSyncStatusStore.getState(),
   };
 }

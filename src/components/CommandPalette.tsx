@@ -2,22 +2,17 @@ import { useMemo, useCallback, useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Command } from 'cmdk';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Search, Home, PlusCircle, BarChart3 } from 'lucide-react';
-import Fuse from 'fuse.js';
+import { Search, Home, PlusCircle, BarChart3, Folder } from 'lucide-react';
+import { useFolderStore } from '@/stores/useFolderStore';
 import { useSetStore } from '@/stores/useSetStore';
-import { stripHtml } from '@/lib/utils';
+import { pathLabel } from '@/lib/folderTree';
+import { searchLibrary } from '@/lib/search';
+import { FOLDER_COLORS } from '@/lib/utils';
 import type { StudySet } from '@/types';
 
 interface CommandPaletteProps {
   isOpen: boolean;
   onClose: () => void;
-}
-
-interface FlattenedSet {
-  id: string;
-  title: string;
-  tags: string;
-  terms: string;
 }
 
 const MAX_RESULTS = 8;
@@ -26,6 +21,7 @@ const MAX_SEARCH_RESULTS = 20;
 function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
   const navigate = useNavigate();
   const { sets } = useSetStore();
+  const folders = useFolderStore((s) => s.folders);
   const [query, setQuery] = useState('');
 
   // Reset the search when the palette closes so it reopens clean.
@@ -33,34 +29,6 @@ function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- intentionally clear the query when the controlled palette closes
     if (!isOpen) setQuery('');
   }, [isOpen]);
-
-  const flatSets = useMemo<FlattenedSet[]>(
-    () =>
-      sets.map((s) => ({
-        id: s.id,
-        title: s.title,
-        tags: s.tags.join(' '),
-        terms: s.cards
-          .slice(0, 20)
-          .map((c) => stripHtml(c.term))
-          .join(' '),
-      })),
-    [sets],
-  );
-
-  const fuse = useMemo(
-    () =>
-      new Fuse(flatSets, {
-        keys: [
-          { name: 'title', weight: 0.5 },
-          { name: 'tags', weight: 0.3 },
-          { name: 'terms', weight: 0.2 },
-        ],
-        threshold: 0.4,
-        includeScore: true,
-      }),
-    [flatSets],
-  );
 
   const recentSets = useMemo(
     () =>
@@ -70,23 +38,15 @@ function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
     [sets],
   );
 
-  const setById = useMemo(
-    () => new Map(sets.map((s) => [s.id, s] as const)),
-    [sets],
-  );
-
-  // When searching, cmdk can only score items that are actually rendered, so
-  // drive the visible list from Fuse (which indexes the WHOLE library) rather
-  // than the 8 recents. Fall back to recents when the query is empty.
+  // cmdk only ranks what is on screen, so the list comes from the same search
+  // the pages use, over the whole library.
   const trimmedQuery = query.trim();
-  const displayedSets = useMemo(() => {
-    if (!trimmedQuery) return recentSets;
-    return fuse
-      .search(trimmedQuery)
-      .slice(0, MAX_SEARCH_RESULTS)
-      .map((r) => setById.get(r.item.id))
-      .filter((s): s is StudySet => s != null);
-  }, [trimmedQuery, fuse, recentSets, setById]);
+  const results = useMemo(
+    () => (isOpen && trimmedQuery ? searchLibrary(trimmedQuery, sets, folders) : null),
+    [isOpen, trimmedQuery, sets, folders],
+  );
+  const displayedSets = results?.sets.slice(0, MAX_SEARCH_RESULTS).map((r) => r.set) ?? recentSets;
+  const displayedFolders = results?.folders.slice(0, MAX_RESULTS) ?? [];
 
   const handleSelect = useCallback(
     (setId: string) => {
@@ -146,7 +106,7 @@ function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
                 <Command.Input
                   value={query}
                   onValueChange={setQuery}
-                  placeholder="Search sets, tags, terms..."
+                  placeholder="Search sets, cards and folders..."
                   className="flex-1 h-12 text-base bg-transparent outline-none"
                   style={{
                     color: 'var(--color-text)',
@@ -245,6 +205,32 @@ function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
                     </kbd>
                   </Command.Item>
                 </Command.Group>
+                )}
+
+                {displayedFolders.length > 0 && (
+                  <Command.Group
+                    heading={
+                      <span
+                        className="text-xs font-semibold uppercase tracking-wider px-2"
+                        style={{ color: 'var(--color-text-tertiary)' }}
+                      >
+                        Folders
+                      </span>
+                    }
+                  >
+                    {displayedFolders.map((folder) => (
+                      <Command.Item
+                        key={folder.id}
+                        value={folder.id}
+                        onSelect={() => handleAction(`/folders/${folder.id}`)}
+                        className="flex items-center gap-3 px-3 py-2 text-sm rounded-md cursor-pointer"
+                        style={{ color: 'var(--color-text)' }}
+                      >
+                        <Folder size={16} className="flex-shrink-0" style={{ color: FOLDER_COLORS[folder.color] }} />
+                        <span className="flex-1 min-w-0 truncate"><bdi>{pathLabel(folder.id, folders)}</bdi></span>
+                      </Command.Item>
+                    ))}
+                  </Command.Group>
                 )}
 
                 {displayedSets.length > 0 && (

@@ -313,7 +313,7 @@ function contains(outer: string[], inner: string[]): boolean {
   return true;
 }
 
-export function titleKey(title: string): string {
+function titleKey(title: string): string {
   return stripSharedCopySuffix(title).replace(/\s+/g, ' ').toLowerCase();
 }
 
@@ -394,16 +394,4 @@ export function planCleanup(sets: StudySet[]): CleanupPlan {
   }
 
   return { updates, removals };
-}
-
-/** Sets that share a name but not their cards. Only the user can say which
- *  one to keep, so these are shown for review instead of being merged. */
-export function findSameNameSets(sets: StudySet[]): StudySet[][] {
-  const groups = new Map<string, StudySet[]>();
-  for (const set of sets) {
-    if (!set.cards.some((c) => c.term || c.definition || c.imageData)) continue;
-    const key = titleKey(set.title);
-    groups.set(key, [...(groups.get(key) ?? []), set]);
-  }
-  return [...groups.values()].filter((g) => g.length > 1);
 }

@@ -156,7 +156,7 @@ export default function SignInPage() {
                   <button
                     type="button"
                     onClick={() => setShowPassword(!showPassword)}
-                    className="flex items-center cursor-pointer"
+                    className="tap-area flex items-center cursor-pointer"
                     style={{ color: 'var(--color-text-tertiary)' }}
                     tabIndex={-1}
                     aria-label={showPassword ? 'Hide password' : 'Show password'}

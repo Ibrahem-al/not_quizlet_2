@@ -196,7 +196,7 @@ describe('sharing', () => {
     await a.folders.addFolder(makeFolder('p'));
     await a.folders.addFolder(makeFolder('c', { parentFolderId: 'p' }));
     await a.store.addSet(makeSet('s1', { folderId: 'c' }));
-    const r = await a.sharing.shareFolder('p', a.folders.getDescendantIds('p'), a.store.sets);
+    const r = await a.sharing.shareFolder('p', ['c'], a.store.sets);
     expect(r.failed).toEqual([]);
     expect(cloud.row('p', 'folders')!.share_token).toBe(r.token);
     expect(cloud.row('c', 'folders')!.parent_folder_id).toBe('p');
@@ -283,11 +283,94 @@ describe('folders', () => {
     await a.sync();
     const b = await signedIn();
     await b.sync();
-    await a.folders.removeFolder('p');
+    await a.library.deleteFolder('p', false);
     await a.sync();
     await b.sync();
     expect(b.folders.folders.map((f) => [f.id, f.parentFolderId])).toEqual([['c', undefined]]);
     expect(cloud.rows('folders')).toHaveLength(1);
+  });
+});
+
+describe('the library as a file system', () => {
+  it('numbers a name that is taken, says so, and only within one place', async () => {
+    const bio = await a.library.createFolder('Biology', 'blue', undefined);
+    const first = await a.library.createSet('Cells', undefined);
+    expect(a.told()).toEqual([]);
+    const second = await a.library.createSet('cells ', undefined);
+    expect(a.told()).toEqual(['cells (2)']);
+    const inside = await a.library.createSet('Cells', bio);
+    await a.library.createFolder('Cells', 'blue', bio);
+    expect(a.told()).toEqual([]);
+    await a.library.moveItem('set', inside, undefined);
+    expect(a.told()).toEqual(['Cells (3)']);
+    await a.library.renameItem('set', second, 'CELLS');
+    expect(a.told()).toEqual(['CELLS (2)']);
+    // Its own name is not in the way, and letter case can be changed.
+    await a.library.renameItem('set', first, 'CELLS');
+    expect(a.told()).toEqual([]);
+    await a.sync();
+    expect(cloud.rows().map((r) => r.title).sort()).toEqual(['CELLS', 'CELLS (2)', 'Cells (3)']);
+  });
+  it('moves sets and folders in, out and between folders on every device', async () => {
+    const [x, y] = [await a.library.createFolder('X', 'blue', undefined), await a.library.createFolder('Y', 'red', undefined)];
+    const inner = await a.library.createFolder('Inner', 'blue', x);
+    const set = await a.library.createSet('S', inner);
+    await a.library.moveItem('folder', inner, y);
+    await a.library.moveItem('folder', y, inner); // into its own subfolder: refused
+    await a.library.moveItem('folder', y, y);
+    await a.sync();
+    const b = await signedIn();
+    await b.sync();
+    expect([b.folder(inner)!.parentFolderId, b.folder(y)!.parentFolderId, b.set(set)!.folderId]).toEqual([y, undefined, inner]);
+    await b.library.moveItem('set', set, x);
+    await b.library.moveItem('folder', inner, undefined);
+    await b.sync();
+    await a.sync();
+    expect([a.set(set)!.folderId, a.folder(inner)!.parentFolderId]).toEqual([x, undefined]);
+    await a.library.moveItem('set', set, undefined);
+    await a.sync();
+    expect(cloud.row(set)!.folder_id).toBeNull();
+  });
+  it('deletes a folder with or without what is inside', async () => {
+    const top = await a.library.createFolder('Top', 'blue', undefined);
+    const sub = await a.library.createFolder('Top', 'blue', top);
+    const deep = await a.library.createFolder('Deep', 'blue', sub);
+    await a.library.createSet('One', undefined);
+    const one = await a.library.createSet('One', top);
+    const two = await a.library.createSet('Two', deep);
+    await a.library.deleteFolder(top, false);
+    // The folder's own name is free again; the set's name was taken outside.
+    expect(a.told()).toEqual(['One (2)']);
+    expect([a.set(one)!.folderId, a.folder(sub)!.name, a.folder(sub)!.parentFolderId]).toEqual([undefined, 'Top', undefined]);
+    expect(a.set(two)!.folderId).toBe(deep);
+    await a.library.deleteFolder(sub, true);
+    await a.sync();
+    expect(cloud.rows('folders')).toHaveLength(0);
+    expect(cloud.rows().map((r) => r.title).sort()).toEqual(['One', 'One (2)']);
+  });
+  it('never sends folders that contain each other', async () => {
+    const [x, y] = [await a.library.createFolder('X', 'blue', undefined), await a.library.createFolder('Y', 'red', undefined)];
+    await a.sync();
+    const b = await signedIn();
+    await b.sync();
+    await a.library.moveItem('folder', x, y);
+    await b.library.moveItem('folder', y, x);
+    await a.sync();
+    await b.sync();
+    await a.sync();
+    const parents = [cloud.row(x, 'folders')!.parent_folder_id, cloud.row(y, 'folders')!.parent_folder_id];
+    expect(parents.filter(Boolean)).toHaveLength(1);
+    expect(a.folders.folders.map((f) => f.parentFolderId ?? null).sort()).toEqual([...parents].sort());
+  });
+  it('sends unsent work after a restart even if the first contact fails', async () => {
+    await a.store.addSet(makeSet('s1', { userId: U }));
+    a.engine.resetSyncQueue(); // the app was closed before it could send
+    await a.engine.queueUnsent(U);
+    expect(a.status().pending).toBe(1);
+    await a.engine.drainSyncQueue();
+    expect(cloud.row('s1')!.title).toBe('Set s1');
+    await a.engine.queueUnsent(U);
+    expect(a.status().pending).toBe(0);
   });
 });
 

@@ -268,3 +268,27 @@ p { text-wrap: pretty; }
 @keyframes spGlow { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
 @keyframes spChase { 0% { opacity: 1; } 33% { opacity: 0.25; } 66% { opacity: 0.6; } }
 @media (prefers-reduced-motion: reduce) { .sp-bulb, .sp-bulb-chase { animation: none; } }
+
+/* ===== Touch screens ===== */
+@media (pointer: coarse) {
+  /* iPhones zoom the whole page when a field with text under 16px is tapped. */
+  input:not([type='checkbox'], [type='radio'], [type='range']).text-sm,
+  textarea.text-sm,
+  select.text-sm {
+    font-size: max(1rem, 16px);
+  }
+
+  /* A finger-sized tap area around small buttons, without changing their look. */
+  .tap-area {
+    position: relative;
+  }
+  .tap-area::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: max(100%, 2.5rem);
+    height: max(100%, 2.5rem);
+    transform: translate(-50%, -50%);
+  }
+}

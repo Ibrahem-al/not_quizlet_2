@@ -27,21 +27,34 @@ async function pullAll(force: boolean): Promise<void> {
 /** Show the library of whoever is signed in now, and nobody else's. */
 async function switchUser(userId: string | null): Promise<void> {
   const { sets, folders } = await loadStores();
-  const { resetSyncQueue } = await import('@/lib/syncEngine');
+  const { queueUnsent, resetSyncQueue } = await import('@/lib/syncEngine');
   resetSyncQueue();
   await Promise.all([sets.reloadLocal(), folders.reloadLocal()]);
-  if (userId) await pullAll(true);
+  if (!userId) return;
+  await queueUnsent(userId);
+  await pullAll(true);
 }
 
 /** Starts the listeners; returns a cleanup function. */
 export function startCloudBootstrap(): () => void {
-  let lastUserId: string | null = null;
+  let lastUserId: string | null | undefined = null;
   let hiddenAt: number | null = null;
 
   const onUser = (userId: string | null) => {
     if (userId === lastUserId) return;
     lastUserId = userId;
-    void switchUser(userId);
+    switchUser(userId).catch((error: unknown) => {
+      // Part of the app could not be downloaded: start over on the next chance.
+      console.warn('Could not load the library:', error);
+      if (lastUserId === userId) lastUserId = undefined;
+    });
+  };
+  const refresh = () => {
+    const userId = useAuthStore.getState().user?.id ?? null;
+    if (userId !== lastUserId) onUser(userId);
+    else if (userId) {
+      pullAll(true).catch((error: unknown) => console.warn('Could not refresh:', error));
+    }
   };
   onUser(useAuthStore.getState().user?.id ?? null);
   const unsubscribe = useAuthStore.subscribe((state) => onUser(state.user?.id ?? null));
@@ -53,17 +66,14 @@ export function startCloudBootstrap(): () => void {
     }
     const awayLong = hiddenAt !== null && Date.now() - hiddenAt > REFRESH_AFTER_HIDDEN_MS;
     hiddenAt = null;
-    if (awayLong && useAuthStore.getState().user) void pullAll(true);
-  };
-  const onOnline = () => {
-    if (useAuthStore.getState().user) void pullAll(true);
+    if (awayLong || lastUserId === undefined) refresh();
   };
   document.addEventListener('visibilitychange', onVisibility);
-  window.addEventListener('online', onOnline);
+  window.addEventListener('online', refresh);
 
   return () => {
     unsubscribe();
     document.removeEventListener('visibilitychange', onVisibility);
-    window.removeEventListener('online', onOnline);
+    window.removeEventListener('online', refresh);
   };
 }

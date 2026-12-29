@@ -1,17 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Copy, History } from 'lucide-react';
-import type { StudySet } from '@/types';
+import type { Folder, StudySet } from '@/types';
 import { getRecovery, type RecoveryEntry, type RecoveryReason } from '@/db';
 import { isVisibleToActiveUser } from '@/lib/activeUser';
-import { findSameNameSets } from '@/lib/setMerge';
-import { generateId } from '@/lib/utils';
+import { findSameNames, pathLabel, type SameNameGroup } from '@/lib/folderTree';
+import { createSet, numberSameNames } from '@/lib/libraryActions';
 import { useSetStore } from '@/stores/useSetStore';
 import { useToastStore } from '@/stores/useToastStore';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
-
-const KEPT_KEY = 'sf_same_name_ok';
 
 const REASONS: Record<RecoveryReason, string> = {
   deleted: 'You deleted it',
@@ -20,33 +18,19 @@ const REASONS: Record<RecoveryReason, string> = {
   'deleted-elsewhere': 'Deleted on another device',
 };
 
-const groupKey = (group: StudySet[]) => group.map((s) => s.id).sort().join(',');
 const cardLabel = (set: StudySet) => `${set.cards.length} card${set.cards.length === 1 ? '' : 's'}`;
 
-function readKept(): string[] {
-  try {
-    return JSON.parse(localStorage.getItem(KEPT_KEY) || '[]') as string[];
-  } catch {
-    return [];
-  }
-}
-
-/** Home page helpers: review sets that share a name, and bring back sets
+/** Home page helpers: review items that share a name in one folder, and bring back sets
  *  that were removed on this device in the last 30 days. */
-function LibraryCare({ sets }: { sets: StudySet[] }) {
+function LibraryCare({ sets, folders }: { sets: StudySet[]; folders: Folder[] }) {
   const navigate = useNavigate();
   const removeSet = useSetStore((s) => s.removeSet);
-  const addSet = useSetStore((s) => s.addSet);
   const addToast = useToastStore((s) => s.addToast);
-  const [kept, setKept] = useState(readKept);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [recovery, setRecovery] = useState<RecoveryEntry[]>([]);
 
-  const groups = useMemo(
-    () => findSameNameSets(sets).filter((g) => !kept.includes(groupKey(g))),
-    [sets, kept],
-  );
+  const groups = useMemo(() => findSameNames(sets, folders), [sets, folders]);
 
   useEffect(() => {
     let active = true;
@@ -58,35 +42,24 @@ function LibraryCare({ sets }: { sets: StudySet[] }) {
     };
   }, [sets]);
 
-  const keepAll = useCallback(
-    (group: StudySet[]) => {
-      const next = [...kept, groupKey(group)];
-      setKept(next);
-      try {
-        localStorage.setItem(KEPT_KEY, JSON.stringify(next));
-      } catch {
-        // asked again next time
-      }
-    },
-    [kept],
-  );
+  const keepAll = async (group: SameNameGroup) => {
+    setReviewOpen(false);
+    await numberSameNames(group.kind, group.ids);
+  };
 
   const restore = useCallback(
     async (entry: RecoveryEntry) => {
-      const id = generateId();
-      await addSet({
+      // Back to its folder if that still exists, otherwise to the top level.
+      const id = await createSet(entry.set.title, entry.set.folderId, {
         ...entry.set,
-        id,
         shareToken: undefined,
-        folderId: undefined,
         hiddenReason: undefined,
-        updatedAt: Date.now(),
       });
       setRecoveryOpen(false);
       addToast('success', `"${entry.set.title}" is back in your library.`);
       navigate(`/sets/${id}`);
     },
-    [addSet, addToast, navigate],
+    [addToast, navigate],
   );
 
   if (groups.length === 0 && recovery.length === 0) return null;
@@ -103,8 +76,8 @@ function LibraryCare({ sets }: { sets: StudySet[] }) {
           onClick={() => setReviewOpen(true)}
         >
           {groups.length === 1
-            ? 'Some sets have the same name'
-            : `${groups.length} names are used by more than one set`}
+            ? 'A name is used more than once'
+            : `${groups.length} names are used more than once`}
         </Button>
       )}
       {recovery.length > 0 && (
@@ -118,7 +91,7 @@ function LibraryCare({ sets }: { sets: StudySet[] }) {
         </Button>
       )}
 
-      <Modal isOpen={reviewOpen} onClose={() => setReviewOpen(false)} title="Sets with the same name">
+      <Modal isOpen={reviewOpen} onClose={() => setReviewOpen(false)} title="Same name, same place">
         <div className="flex flex-col gap-5 max-h-[60vh] overflow-y-auto">
           {groups.length === 0 && (
             <p className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
@@ -126,28 +99,48 @@ function LibraryCare({ sets }: { sets: StudySet[] }) {
             </p>
           )}
           {groups.map((group) => (
-            <div key={groupKey(group)} className="flex flex-col gap-2">
-              {group.map((set) => (
-                <div key={set.id} className="flex items-center gap-2 p-3 rounded-lg" style={rowStyle}>
-                  <div className="flex-1 min-w-0">
-                    <p className="font-medium truncate" style={{ color: 'var(--color-text)' }}>
-                      {set.title}
-                    </p>
-                    <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
-                      {cardLabel(set)}, edited {new Date(set.updatedAt).toLocaleDateString()}
-                      {set.shareToken ? ', has a share link' : ''}
-                    </p>
-                  </div>
-                  <Button variant="ghost" size="sm" onClick={() => navigate(`/sets/${set.id}`)}>
-                    Open
-                  </Button>
-                  <Button variant="danger" size="sm" onClick={() => void removeSet(set.id)}>
-                    Delete
-                  </Button>
-                </div>
-              ))}
-              <Button variant="ghost" size="sm" onClick={() => keepAll(group)}>
-                Keep all of these
+            <div key={group.ids.join()} className="flex flex-col gap-2">
+              {group.kind === 'set'
+                ? sets
+                    .filter((s) => group.ids.includes(s.id))
+                    .map((set) => (
+                      <div key={set.id} className="flex items-center gap-2 p-3 rounded-lg" style={rowStyle}>
+                        <div className="flex-1 min-w-0">
+                          <p className="font-medium truncate" style={{ color: 'var(--color-text)' }}>
+                            <bdi>{set.title}</bdi>
+                          </p>
+                          <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+                            {cardLabel(set)}, edited {new Date(set.updatedAt).toLocaleDateString()}
+                            {set.shareToken ? ', has a share link' : ''}
+                          </p>
+                        </div>
+                        <Button variant="ghost" size="sm" onClick={() => navigate(`/sets/${set.id}`)}>
+                          Open
+                        </Button>
+                        <Button variant="danger" size="sm" onClick={() => void removeSet(set.id)}>
+                          Delete
+                        </Button>
+                      </div>
+                    ))
+                : folders
+                    .filter((f) => group.ids.includes(f.id))
+                    .map((folder) => (
+                      <div key={folder.id} className="flex items-center gap-2 p-3 rounded-lg" style={rowStyle}>
+                        <div className="flex-1 min-w-0">
+                          <p className="font-medium truncate" style={{ color: 'var(--color-text)' }}>
+                            <bdi>{pathLabel(folder.id, folders)}</bdi>
+                          </p>
+                          <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+                            Folder, {sets.filter((s) => s.folderId === folder.id).length} sets
+                          </p>
+                        </div>
+                        <Button variant="ghost" size="sm" onClick={() => navigate(`/folders/${folder.id}`)}>
+                          Open
+                        </Button>
+                      </div>
+                    ))}
+              <Button variant="outline" size="sm" onClick={() => void keepAll(group)}>
+                Keep all and number them
               </Button>
             </div>
           ))}

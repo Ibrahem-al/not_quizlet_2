@@ -285,7 +285,7 @@ export function TipTapEditor({
         onClick={handleImageUpload}
         title="Insert image"
         aria-label="Insert image"
-        className="absolute right-0 -top-6 flex items-center justify-center w-6 h-6 rounded cursor-pointer"
+        className="tap-area absolute! right-0 -top-6 flex items-center justify-center w-6 h-6 rounded cursor-pointer"
         style={{ background: 'transparent', border: 'none', color: 'var(--color-text-tertiary)' }}
       >
         <ImagePlus size={14} />

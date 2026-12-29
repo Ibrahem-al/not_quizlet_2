@@ -1,6 +1,5 @@
-import { useState, useMemo, useCallback, useEffect } from 'react';
+import { useState, useMemo, useCallback, useDeferredValue, useEffect } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
-import { motion } from 'framer-motion';
 import {
   ArrowLeft,
   Edit3,
@@ -9,14 +8,14 @@ import {
   Search,
   ChevronRight,
   Palette,
-  Folder,
+  FolderInput,
   FolderPlus,
   Share2,
   Link2Off,
   Copy,
   Loader2,
 } from 'lucide-react';
-import type { FolderColor } from '@/types';
+import type { Folder, FolderColor } from '@/types';
 import { useFolderStore } from '@/stores/useFolderStore';
 import { useSetStore } from '@/stores/useSetStore';
 import { useAuthStore } from '@/stores/useAuthStore';
@@ -28,16 +27,19 @@ import PageTransition from '@/components/layout/PageTransition';
 import SetCard from '@/components/SetCard';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
-import { cn, generateId, FOLDER_COLORS } from '@/lib/utils';
-
-const COLOR_KEYS = Object.keys(FOLDER_COLORS) as FolderColor[];
+import { FolderCard, FolderGrid } from '@/components/FolderCard';
+import { FolderColorPicker, NewFolderForm } from '@/components/NewFolderForm';
+import MoveToFolderModal from '@/components/MoveToFolderModal';
+import { folderPath, foldersBelow, foldersIn, pathLabel } from '@/lib/folderTree';
+import { createFolder, deleteFolder, renameItem } from '@/lib/libraryActions';
+import { searchLibrary, type SetResult } from '@/lib/search';
+import { FOLDER_COLORS } from '@/lib/utils';
 
 function FolderDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { folders, loadFolders, updateFolder, removeFolder, addFolder, getDescendantIds } =
-    useFolderStore();
-  const { sets, loadSets, addSet, updateSet, removeSet } = useSetStore();
+  const { folders, loadFolders, patchFolder } = useFolderStore();
+  const { sets, loadSets, removeSet } = useSetStore();
   const [loaded, setLoaded] = useState(false);
 
   // Opened directly or refreshed: nothing else has loaded the library yet.
@@ -57,8 +59,8 @@ function FolderDetailPage() {
   const [deleteWithSets, setDeleteWithSets] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [showNewSubfolder, setShowNewSubfolder] = useState(false);
-  const [newSubfolderName, setNewSubfolderName] = useState('');
-  const [newSubfolderColor, setNewSubfolderColor] = useState<FolderColor>('blue');
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [sharing, setSharing] = useState(false);
 
   // Seed the edit fields only when NOT editing (i.e. on mount / when the
@@ -74,132 +76,67 @@ function FolderDetailPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [folder?.id, isEditing]);
 
-  const childFolders = useMemo(() => {
-    if (!id) return [];
-    return folders.filter((f) => f.parentFolderId === id).sort((a, b) => a.name.localeCompare(b.name));
-  }, [folders, id]);
+  const childFolders = useMemo(() => foldersIn(id, folders), [folders, id]);
+  const query = useDeferredValue(searchQuery);
+  const searching = query.trim().length > 0;
+  /** Search covers this folder and everything below it. */
+  const results = useMemo(
+    () => (searching ? searchLibrary(query, sets, folders, id) : null),
+    [searching, query, sets, folders, id],
+  );
+  const shownFolders = results?.folders ?? childFolders;
+  const shownSets: SetResult[] = useMemo(
+    () => results?.sets ?? sets.filter((s) => s.folderId === id).map((set) => ({ set })),
+    [results, sets, id],
+  );
 
-  const folderSets = useMemo(() => {
-    if (!id) return [];
-    return sets.filter((s) => s.folderId === id);
-  }, [sets, id]);
-
-  const filteredSets = useMemo(() => {
-    if (!searchQuery.trim()) return folderSets;
-    const q = searchQuery.toLowerCase();
-    return folderSets.filter(
-      (s) =>
-        s.title.toLowerCase().includes(q) ||
-        s.tags.some((t) => t.toLowerCase().includes(q)),
-    );
-  }, [folderSets, searchQuery]);
-
-  const filteredFolders = useMemo(() => {
-    if (!searchQuery.trim()) return childFolders;
-    const q = searchQuery.toLowerCase();
-    return childFolders.filter((f) => f.name.toLowerCase().includes(q));
-  }, [childFolders, searchQuery]);
+  /** What is inside a folder, or where it is when it was found by searching. */
+  const folderDetail = (folder: Folder) => {
+    if (searching) return pathLabel(folder.id, folders);
+    const setCount = sets.filter((s) => s.folderId === folder.id).length;
+    const folderCount = foldersIn(folder.id, folders).length;
+    if (setCount + folderCount === 0) return 'Empty';
+    return [
+      setCount > 0 && `${setCount} set${setCount === 1 ? '' : 's'}`,
+      folderCount > 0 && `${folderCount} folder${folderCount === 1 ? '' : 's'}`,
+    ]
+      .filter(Boolean)
+      .join(', ');
+  };
 
   const handleSaveEdit = useCallback(async () => {
     if (!folder) return;
-    const trimmed = editName.trim();
-    if (!trimmed) return;
-
-    await updateFolder({
-      ...folder,
-      name: trimmed,
-      description: editDescription.trim(),
-      updatedAt: Date.now(),
-    });
+    const name = editName.trim();
+    if (!name) return;
     setIsEditing(false);
-  }, [folder, editName, editDescription, updateFolder]);
+    await patchFolder(folder.id, { description: editDescription.trim() });
+    if (name !== folder.name) await renameItem('folder', folder.id, name);
+  }, [folder, editName, editDescription, patchFolder]);
 
   const handleChangeColor = useCallback(
     async (color: FolderColor) => {
       if (!folder) return;
-      await updateFolder({
-        ...folder,
-        color,
-        updatedAt: Date.now(),
-      });
+      await patchFolder(folder.id, { color });
       setShowColorPicker(false);
     },
-    [folder, updateFolder],
+    [folder, patchFolder],
   );
 
   const handleDelete = useCallback(async () => {
-    if (!folder) return;
-
-    const parentId = folder.parentFolderId ?? undefined;
-
-    if (deleteWithSets) {
-      // Delete all sets in this folder and all descendant folders
-      const allFolderIds = [folder.id, ...getDescendantIds(folder.id)];
-      const setsToDelete = sets.filter((s) => s.folderId && allFolderIds.includes(s.folderId));
-      for (const s of setsToDelete) {
-        await removeSet(s.id);
-      }
-      // Delete all descendant folders, deepest first
-      const descIds = getDescendantIds(folder.id).reverse();
-      for (const did of descIds) {
-        await removeFolder(did);
-      }
-    } else {
-      // Move sets up to parent folder (or root)
-      const setsInFolder = sets.filter((s) => s.folderId === folder.id);
-      for (const s of setsInFolder) {
-        await updateSet({ ...s, folderId: parentId, updatedAt: Date.now() });
-      }
+    if (!folder || deleting) return;
+    setDeleting(true);
+    const parentId = folderPath(folder.id, folders).at(-2)?.id;
+    try {
+      await deleteFolder(folder.id, deleteWithSets);
+      navigate(parentId ? `/folders/${parentId}` : '/', { replace: true });
+    } catch (error) {
+      console.error('Could not delete the folder', error);
+      addToast('error', 'The folder could not be deleted completely. Please try again.');
+      setDeleting(false);
     }
+  }, [folder, folders, deleting, deleteWithSets, navigate, addToast]);
 
-    await removeFolder(folder.id);
-    navigate(parentId ? `/folders/${parentId}` : '/');
-  }, [folder, deleteWithSets, sets, removeSet, removeFolder, updateSet, navigate, getDescendantIds]);
-
-  const handleNewSet = useCallback(async () => {
-    if (!id) return;
-    if (isSupabaseConfigured() && !useAuthStore.getState().user) {
-      navigate('/signin', { state: { returnTo: `/folders/${id}` } });
-      return;
-    }
-    const now = Date.now();
-    const newSet = {
-      id: generateId(),
-      title: 'Untitled Set',
-      description: '',
-      createdAt: now,
-      updatedAt: now,
-      tags: [],
-      cards: [],
-      lastStudied: 0,
-      studyStats: { totalSessions: 0, averageAccuracy: 0, streakDays: 0 },
-      visibility: 'private' as const,
-      folderId: id,
-    };
-    await addSet(newSet);
-    navigate(`/sets/${newSet.id}`);
-  }, [id, addSet, navigate]);
-
-  const handleCreateSubfolder = useCallback(async () => {
-    const trimmed = newSubfolderName.trim();
-    if (!trimmed || !id) return;
-
-    const now = Date.now();
-    const newFolder = {
-      id: generateId(),
-      userId: '',
-      name: trimmed,
-      description: '',
-      color: newSubfolderColor,
-      parentFolderId: id,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await addFolder(newFolder);
-    setNewSubfolderName('');
-    setNewSubfolderColor('blue');
-    setShowNewSubfolder(false);
-  }, [newSubfolderName, newSubfolderColor, id, addFolder]);
+  const handleNewSet = useCallback(() => navigate(`/sets/new?folder=${id}`), [id, navigate]);
 
   const handleDeleteSet = useCallback(
     async (setId: string) => {
@@ -229,7 +166,7 @@ function FolderDetailPage() {
         await unshareFolder(folder.id);
         addToast('info', 'Share link removed.');
       } else {
-        const { token, failed } = await shareFolder(folder.id, getDescendantIds(folder.id), sets);
+        const { token, failed } = await shareFolder(folder.id, foldersBelow(folder.id, folders), sets);
         const copied = await copyText(`${window.location.origin}/shared/folder/${token}`);
         addToast(
           'success',
@@ -249,7 +186,7 @@ function FolderDetailPage() {
     } finally {
       setSharing(false);
     }
-  }, [folder, user, sets, getDescendantIds, addToast]);
+  }, [folder, folders, user, sets, addToast]);
 
   const handleCopyShareLink = useCallback(async () => {
     if (!shareUrl) return;
@@ -257,16 +194,7 @@ function FolderDetailPage() {
     else addToast('error', 'Failed to copy link.');
   }, [shareUrl, addToast]);
 
-  // Breadcrumb: find parent chain
-  const breadcrumbs = useMemo(() => {
-    const crumbs: { id: string; name: string }[] = [];
-    let current = folder;
-    while (current) {
-      crumbs.unshift({ id: current.id, name: current.name });
-      current = folders.find((f) => f.id === current?.parentFolderId);
-    }
-    return crumbs;
-  }, [folder, folders]);
+  const breadcrumbs = useMemo(() => folderPath(id, folders), [id, folders]);
 
   if (!folder && !loaded) {
     return (
@@ -348,12 +276,14 @@ function FolderDetailPage() {
                 <input
                   autoFocus
                   value={editName}
+                  dir="auto"
+                  aria-label="Folder name"
                   onChange={(e) => setEditName(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') handleSaveEdit();
                     if (e.key === 'Escape') setIsEditing(false);
                   }}
-                  className="text-2xl font-bold h-10 px-2"
+                  className="w-full min-w-0 text-2xl font-bold h-10 px-2"
                   style={{
                     color: 'var(--color-text)',
                     background: 'var(--color-surface)',
@@ -389,7 +319,7 @@ function FolderDetailPage() {
             ) : (
               <div className="min-w-0">
                 <h1
-                  className="text-2xl font-bold truncate"
+                  className="text-2xl font-bold [overflow-wrap:anywhere]"
                   style={{ color: 'var(--color-text)' }}
                 >
                   {folder.name}
@@ -412,6 +342,8 @@ function FolderDetailPage() {
                 variant="ghost"
                 size="icon"
                 onClick={() => setIsEditing(true)}
+                aria-label="Rename folder"
+                title="Rename folder"
                 icon={<Edit3 size={16} />}
               >
                 {''}
@@ -420,6 +352,8 @@ function FolderDetailPage() {
                 variant="ghost"
                 size="icon"
                 onClick={() => setShowColorPicker(true)}
+                aria-label="Change color"
+                title="Change color"
                 icon={<Palette size={16} />}
               >
                 {''}
@@ -427,7 +361,19 @@ function FolderDetailPage() {
               <Button
                 variant="ghost"
                 size="icon"
+                onClick={() => setMoveOpen(true)}
+                aria-label="Move folder"
+                title="Move folder"
+                icon={<FolderInput size={16} />}
+              >
+                {''}
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
                 onClick={() => setShowDeleteModal(true)}
+                aria-label="Delete folder"
+                title="Delete folder"
                 icon={<Trash2 size={16} />}
               >
                 {''}
@@ -446,6 +392,7 @@ function FolderDetailPage() {
                   variant="ghost"
                   size="icon"
                   onClick={handleCopyShareLink}
+                  aria-label="Copy share link"
                   icon={<Copy size={16} />}
                 >
                   {''}
@@ -468,7 +415,7 @@ function FolderDetailPage() {
             <span className="truncate" style={{ color: 'var(--color-text-secondary)' }}>{shareUrl}</span>
             <button
               onClick={handleCopyShareLink}
-              className="flex items-center gap-1 px-2 py-1 rounded text-xs font-medium cursor-pointer flex-shrink-0"
+              className="tap-area flex items-center gap-1 px-2 py-1 rounded text-xs font-medium cursor-pointer flex-shrink-0"
               style={{
                 background: 'var(--color-primary)',
                 color: '#ffffff',
@@ -493,6 +440,8 @@ function FolderDetailPage() {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search in this folder..."
+              aria-label="Search in this folder"
+              type="search"
               className="w-full h-10 pl-10 pr-3 text-sm"
               style={{
                 background: 'var(--color-surface)',
@@ -522,139 +471,74 @@ function FolderDetailPage() {
           </div>
         </div>
 
-        {/* New Subfolder inline form */}
         {showNewSubfolder && (
-          <motion.div
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: 'auto', opacity: 1 }}
-            className="rounded-xl p-4 mb-6"
+          <div
+            className="p-4 mb-6"
             style={{
               background: 'var(--color-surface)',
               border: '1px solid var(--color-border)',
               borderRadius: 'var(--radius-lg)',
-              overflow: 'hidden',
             }}
           >
-            <div className="flex flex-wrap items-center gap-3">
-              <input
-                autoFocus
-                value={newSubfolderName}
-                onChange={(e) => setNewSubfolderName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleCreateSubfolder();
-                  if (e.key === 'Escape') { setShowNewSubfolder(false); setNewSubfolderName(''); }
-                }}
-                placeholder="Subfolder name"
-                className="basis-full sm:basis-auto sm:flex-1 min-w-0 h-9 px-3 text-sm"
-                style={{
-                  background: 'var(--color-muted)',
-                  color: 'var(--color-text)',
-                  border: '1px solid var(--color-border)',
-                  borderRadius: 'var(--radius-md)',
-                  fontFamily: 'var(--font-sans)',
-                  outline: 'none',
-                }}
-              />
-              <div className="flex flex-wrap gap-1.5">
-                {COLOR_KEYS.map((color) => (
-                  <button
-                    key={color}
-                    onClick={() => setNewSubfolderColor(color)}
-                    className="w-5 h-5 rounded-full cursor-pointer flex-shrink-0"
-                    style={{
-                      background: FOLDER_COLORS[color],
-                      border: 'none',
-                      outline: newSubfolderColor === color ? '2px solid var(--color-text)' : 'none',
-                      outlineOffset: 2,
-                      transform: newSubfolderColor === color ? 'scale(1.15)' : 'scale(1)',
-                    }}
-                    aria-label={color}
-                  />
-                ))}
-              </div>
-              <Button size="sm" onClick={handleCreateSubfolder}>Create</Button>
-              <Button size="sm" variant="ghost" onClick={() => { setShowNewSubfolder(false); setNewSubfolderName(''); }}>Cancel</Button>
-            </div>
-          </motion.div>
+            <NewFolderForm
+              placeholder="Subfolder name"
+              onCreate={async (name, color) => {
+                await createFolder(name, color, folder.id);
+                setShowNewSubfolder(false);
+              }}
+              onCancel={() => setShowNewSubfolder(false)}
+            />
+          </div>
         )}
 
-        {/* Subfolders */}
-        {filteredFolders.length > 0 && (
+        {shownFolders.length > 0 && (
           <div className="mb-6">
             <p className="text-xs font-semibold uppercase tracking-wider mb-3" style={{ color: 'var(--color-text-tertiary)' }}>
               Subfolders
             </p>
-            <div
-              className="grid gap-3"
-              style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(12.5rem, 100%), 1fr))' }}
-            >
-              {filteredFolders.map((child) => {
-                const childSetCount = sets.filter((s) => s.folderId === child.id).length;
-                const childSubfolderCount = folders.filter((f) => f.parentFolderId === child.id).length;
-                return (
-                  <motion.div
-                    key={child.id}
-                    whileHover={{ y: -2 }}
-                    onClick={() => navigate(`/folders/${child.id}`)}
-                    className="flex items-center gap-3 p-4 rounded-xl cursor-pointer"
-                    style={{
-                      background: 'var(--color-surface)',
-                      border: '1px solid var(--color-border)',
-                      borderRadius: 'var(--radius-lg)',
-                      boxShadow: 'var(--shadow-xs)',
-                    }}
-                  >
-                    <Folder size={20} style={{ color: FOLDER_COLORS[child.color], flexShrink: 0 }} />
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium truncate" style={{ color: 'var(--color-text)' }}>
-                        {child.name}
-                      </p>
-                      <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-                        {childSetCount} set{childSetCount !== 1 ? 's' : ''}
-                        {childSubfolderCount > 0 && `, ${childSubfolderCount} folder${childSubfolderCount !== 1 ? 's' : ''}`}
-                      </p>
-                    </div>
-                    <ChevronRight size={14} style={{ color: 'var(--color-text-tertiary)', flexShrink: 0 }} />
-                  </motion.div>
-                );
-              })}
-            </div>
+            <FolderGrid>
+              {shownFolders.map((child) => (
+                <FolderCard key={child.id} folder={child} detail={folderDetail(child)} />
+              ))}
+            </FolderGrid>
           </div>
         )}
 
-        {/* Sets */}
-        {filteredSets.length > 0 && (
+        {shownSets.length > 0 && (
           <div>
-            {filteredFolders.length > 0 && (
+            {shownFolders.length > 0 && (
               <p className="text-xs font-semibold uppercase tracking-wider mb-3" style={{ color: 'var(--color-text-tertiary)' }}>
                 Sets
               </p>
             )}
-            <motion.div
+            <div
               className="grid gap-4"
-              style={{
-                gridTemplateColumns: 'repeat(auto-fill, minmax(min(17.5rem, 100%), 1fr))',
-              }}
+              style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(17.5rem, 100%), 1fr))' }}
             >
-              {filteredSets.map((set) => (
-                <SetCard key={set.id} set={set} onDelete={handleDeleteSet} />
+              {shownSets.map(({ set, card }) => (
+                <SetCard
+                  key={set.id}
+                  set={set}
+                  location={set.folderId !== id ? pathLabel(set.folderId, folders) : undefined}
+                  matchedCard={card}
+                  onDelete={handleDeleteSet}
+                />
               ))}
-            </motion.div>
+            </div>
           </div>
         )}
 
-        {filteredSets.length === 0 && filteredFolders.length === 0 && (
+        {shownSets.length === 0 && shownFolders.length === 0 && (
           <div className="text-center py-16">
-            <p
-              className="text-sm"
-              style={{ color: 'var(--color-text-tertiary)' }}
-            >
-              {searchQuery
-                ? 'No items match your search.'
+            <p className="text-sm" style={{ color: 'var(--color-text-tertiary)' }}>
+              {searching
+                ? 'Nothing in this folder or its subfolders matches your search.'
                 : 'This folder is empty. Create a new set or subfolder to get started.'}
             </p>
           </div>
         )}
+
+        <MoveToFolderModal isOpen={moveOpen} onClose={() => setMoveOpen(false)} kind="folder" id={folder.id} />
 
         {/* Color Picker Modal */}
         <Modal
@@ -663,25 +547,7 @@ function FolderDetailPage() {
           title="Change Color"
           size="sm"
         >
-          <div className="flex flex-wrap gap-3 justify-center py-2">
-            {COLOR_KEYS.map((color) => (
-              <button
-                key={color}
-                onClick={() => handleChangeColor(color)}
-                className={cn(
-                  'w-8 h-8 rounded-full cursor-pointer transition-transform',
-                )}
-                style={{
-                  background: FOLDER_COLORS[color],
-                  border: 'none',
-                  outline: folder.color === color ? '2px solid var(--color-text)' : 'none',
-                  outlineOffset: 3,
-                  transform: folder.color === color ? 'scale(1.15)' : 'scale(1)',
-                }}
-                aria-label={color}
-              />
-            ))}
-          </div>
+          <FolderColorPicker value={folder.color} onChange={(color) => void handleChangeColor(color)} />
         </Modal>
 
         {/* Delete Confirmation Modal */}
@@ -721,7 +587,7 @@ function FolderDetailPage() {
                   Keep sets
                 </p>
                 <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-                  Sets will be moved to {folder.parentFolderId ? 'the parent folder' : 'the root level'}. Subfolders will also be moved up.
+                  Sets will be moved to {breadcrumbs.length > 1 ? 'the parent folder' : 'Home'}. Subfolders will also be moved up.
                 </p>
               </div>
             </label>
@@ -759,8 +625,8 @@ function FolderDetailPage() {
             >
               Cancel
             </Button>
-            <Button variant="danger" size="sm" onClick={handleDelete}>
-              Delete
+            <Button variant="danger" size="sm" onClick={handleDelete} disabled={deleting}>
+              {deleting ? 'Deleting...' : 'Delete'}
             </Button>
           </div>
         </Modal>

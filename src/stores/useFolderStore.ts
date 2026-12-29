@@ -20,17 +20,18 @@ function sortFolders(folders: Folder[]): Folder[] {
 
 interface FolderStore {
   folders: Folder[];
-  selectedFolderId: string | null;
 
+  /** Read this device's copy, once per session. */
+  hydrate: () => Promise<void>;
   loadFolders: (options?: LoadOptions) => Promise<void>;
   /** Re-read this device's copy, e.g. after a different user signed in. */
   reloadLocal: () => Promise<void>;
   addFolder: (folder: Folder) => Promise<void>;
   updateFolder: (folder: Folder) => Promise<void>;
+  /** Change some fields of the stored copy. */
+  patchFolder: (id: string, patch: Partial<Folder>) => Promise<void>;
+  /** Removes only the folder itself: see deleteFolder in libraryActions. */
   removeFolder: (id: string) => Promise<void>;
-  selectFolder: (id: string | null) => void;
-  /** Get all descendant folder IDs (recursive) */
-  getDescendantIds: (id: string) => string[];
 }
 
 export const useFolderStore = create<FolderStore>((set, get) => {
@@ -44,10 +45,7 @@ export const useFolderStore = create<FolderStore>((set, get) => {
   };
 
   const hide = (id: string) =>
-    set({
-      folders: get().folders.filter((f) => f.id !== id),
-      selectedFolderId: get().selectedFolderId === id ? null : get().selectedFolderId,
-    });
+    set({ folders: get().folders.filter((f) => f.id !== id) });
 
   onLocalChange((change) => {
     if (change.kind !== 'folder') return;
@@ -65,29 +63,26 @@ export const useFolderStore = create<FolderStore>((set, get) => {
 
   return {
     folders: [],
-    selectedFolderId: null,
 
     reloadLocal: async () => {
       reloadActiveUser();
       const folders = (await getAllFolders()).filter((f) => isVisibleToActiveUser(f.userId));
-      const selected = get().selectedFolderId;
-      set({
-        folders: sortFolders(folders),
-        selectedFolderId: folders.some((f) => f.id === selected) ? selected : null,
-      });
+      set({ folders: sortFolders(folders) });
       foldersHydrated = true;
     },
 
+    hydrate: async () => {
+      if (foldersHydrated) return;
+      localLoadInFlight ??= get()
+        .reloadLocal()
+        .finally(() => {
+          localLoadInFlight = null;
+        });
+      await localLoadInFlight;
+    },
+
     loadFolders: async (options?: LoadOptions) => {
-      // Hydrate from IndexedDB once per session (see useSetStore.loadSets).
-      if (!foldersHydrated) {
-        localLoadInFlight ??= get()
-          .reloadLocal()
-          .finally(() => {
-            localLoadInFlight = null;
-          });
-        await localLoadInFlight;
-      }
+      await get().hydrate();
 
       if (!isSupabaseConfigured()) return;
       const user = await resolveAuthUser();
@@ -116,39 +111,17 @@ export const useFolderStore = create<FolderStore>((set, get) => {
 
     updateFolder: save,
 
+    patchFolder: async (id, patch) => {
+      const current = get().folders.find((f) => f.id === id);
+      if (current) await save({ ...current, ...patch, updatedAt: Date.now() });
+    },
+
     removeFolder: async (id: string) => {
       const folder = get().folders.find((f) => f.id === id);
-      const parentId = folder?.parentFolderId ?? undefined;
-
-      // Move child folders up to the parent.
-      for (const child of get().folders.filter((f) => f.parentFolderId === id)) {
-        await save({ ...child, parentFolderId: parentId, updatedAt: Date.now() });
-      }
-
       const owner = folder?.userId || useAuthStore.getState().user?.id;
       await removeLocal('folder', id, { cloudOwner: owner });
       emitLocalChange({ kind: 'folder', id, value: null });
       queueSync('folder', id);
-    },
-
-    getDescendantIds: (id: string) => {
-      const seen = new Set([id]);
-      const result: string[] = [];
-      const queue = [id];
-      while (queue.length > 0) {
-        const current = queue.shift()!;
-        for (const child of get().folders) {
-          if (child.parentFolderId !== current || seen.has(child.id)) continue;
-          seen.add(child.id);
-          result.push(child.id);
-          queue.push(child.id);
-        }
-      }
-      return result;
-    },
-
-    selectFolder: (id: string | null) => {
-      set({ selectedFolderId: id });
     },
   };
 });
